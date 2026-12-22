@@ -6,7 +6,7 @@ use super::*;
 
 const HELP: &str = "Send a photo of your meal or its nutrition label (as a photo, not a file). \
 A caption such as \"ate half\" helps the estimate.\n\nTo correct a meal, tap Edit under it.";
-const EDIT_HELP: &str = "Reply with only the lines to change, or just a number for the calories.";
+const EDIT_HELP: &str = "Reply with only the lines to change, or just a number for the calories. Change the amount, like \"2 servings\", and I'll adjust the rest.";
 
 pub struct Bot {
     app: Arc<App>,
@@ -65,11 +65,36 @@ fn split_number(text: &str) -> Option<(f64, &str)> {
     Some((text[..end].replace(',', "").parse().ok()?, text[end..].trim()))
 }
 
+/// Splits "2 servings, 250 ml" into 2, "serving" and ", 250 ml". Also reads "1/2 bowl" and "half a bowl".
+fn amount(portion: &str) -> Option<(f64, String, &str)> {
+    let portion = portion.trim();
+    let (number, rest) = match portion.get(..4) {
+        Some(half) if half.eq_ignore_ascii_case("half") => (0.5, portion[4..].trim_start().trim_start_matches("a ")),
+        _ => split_number(portion)?,
+    };
+    let (number, rest) = match rest.strip_prefix('/').and_then(split_number) {
+        Some((below, rest)) => (number / below, rest),
+        None => (number, rest),
+    };
+    let (unit, rest) = rest.split_at(rest.find(|c: char| !c.is_alphabetic()).unwrap_or(rest.len()));
+    let known = number > 0.0 && number.is_finite() && !unit.is_empty();
+    known.then(|| (number, unit.to_lowercase().trim_end_matches('s').to_owned(), rest))
+}
+
 /// Applies lines such as `Protein: 30 g`, `kcal 650` or a bare `650`. Changes nothing if any line is unclear.
-fn apply_edit(meal: &mut Meal, text: &str) -> Result<(), String> {
+/// A new amount of the same unit scales the numbers. Returns a note for the user when it couldn't.
+fn apply_edit(meal: &mut Meal, text: &str) -> Result<&'static str, String> {
+    let before = (amount(&meal.portion).map(|(n, unit, _)| (n, unit)), meal.portion.clone(), [meal.kcal, meal.protein, meal.carbs, meal.fat]);
     let mut changes = Vec::new();
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let unclear = || format!("I couldn't read \"{line}\", so nothing changed. Reply with lines like:\n\nCalories: 650\nProtein: 30\nFood: Chicken rice");
+        // "2 servings" alone, for a meal saved as "1 serving, 250 ml". Grams could mean protein, so they don't count.
+        if let (Some((_, unit, "")), Some((_, old, rest))) = (amount(line), amount(&meal.portion))
+            && unit == old && unit != "g"
+        {
+            changes.push(("portion", format!("{line}{rest}"), 0.0));
+            continue;
+        }
         let word = line.find(|c: char| !c.is_alphabetic()).unwrap_or(line.len());
         let value = line[word..].trim_start_matches([':', '=', ' ']).trim();
         // Either "protein 30 g" or "30 g protein".
@@ -104,7 +129,19 @@ fn apply_edit(meal: &mut Meal, text: &str) -> Result<(), String> {
             _ => meal.fat = number,
         }
     }
-    Ok(())
+    let (old_amount, old_portion, old) = before;
+    let now = [&mut meal.kcal, &mut meal.protein, &mut meal.carbs, &mut meal.fat];
+    // Numbers the user typed win. A copied line that repeats the old number doesn't count as typed.
+    if meal.portion == old_portion || now.iter().zip(old).any(|(now, old)| **now != old) {
+        return Ok("");
+    }
+    match (old_amount, amount(&meal.portion)) {
+        (Some((from, unit)), Some((to, same, _))) if unit == same => {
+            now.into_iter().for_each(|n| *n *= to / from);
+            Ok("")
+        }
+        _ => Ok("\n\nI changed the portion but not the calories. If they should change too, reply with the new number."),
+    }
 }
 
 impl Bot {
@@ -215,9 +252,9 @@ impl Bot {
         let (Some(mut meal), Some(text)) = (meal, message["text"].as_str()) else {
             return self.say(HELP).map(|_| ());
         };
-        apply_edit(&mut meal, text)?;
+        let note = apply_edit(&mut meal, text)?;
         update_meal(&self.app.db.blocking_lock(), meal.id, &meal).map_err(text_of)?;
-        self.show(&meal, "")
+        self.show(&meal, note)
     }
 
     fn log_photo(&self, message: &Value, sizes: &[Value]) -> Result<(), String> {
@@ -361,6 +398,30 @@ mod tests {
         assert_eq!((m.kcal, m.carbs), (600.0, 58.0));
     }
 
+    #[test]
+    fn a_new_amount_scales_the_numbers() {
+        let edit = |portion: &str, text: &str| {
+            let mut m = Meal { portion: portion.into(), kcal: 95.0, protein: 0.0, carbs: 23.8, fat: 0.0, ..laksa() };
+            let note = apply_edit(&mut m, text).unwrap();
+            (m.portion, m.kcal, (m.carbs * 10.0).round() / 10.0, note.is_empty())
+        };
+        let tea = "1 serving, 250 ml (1 glass) per label";
+        let two = "2 servings, 250 ml (1 glass) per label";
+        let doubled = (two.to_owned(), 190.0, 47.6, true);
+        assert_eq!(edit(tea, &format!("Portion: {two}")), doubled);
+        assert_eq!(edit(tea, "2 servings"), doubled);
+        assert_eq!(edit(tea, &format!("Food: Iced tea\nPortion: {two}\nCalories: 95\nProtein: 0\nCarbs: 23.8\nFat: 0")), doubled, "a copied list");
+        assert_eq!(edit(two, "1 serving").1, 47.5);
+        assert_eq!(edit("250 ml", "portion 500ml").1, 190.0);
+        assert_eq!(edit("1 bowl", "Portion: 1/2 bowl").1, 47.5);
+        assert_eq!(edit("1 bowl", "Portion: Half a bowl").1, 47.5);
+        assert_eq!(edit(tea, "2 servings\nCalories: 200"), (two.into(), 200.0, 23.8, true), "typed numbers win");
+        assert_eq!(edit(tea, "Portion: 1 serving"), ("1 serving".into(), 95.0, 23.8, true), "same amount");
+        for (from, to) in [("1 plate", "2 bowls"), ("A bowl", "2 bowls"), ("1 bowl", "large bowl"), ("1 bowl", "0 bowls"), ("1 bowl", "1/0 bowl"), ("1 bowl", "半碗")] {
+            assert_eq!(edit(from, &format!("Portion: {to}")), (to.into(), 95.0, 23.8, false), "{from} to {to}");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn logs_edits_and_deletes_a_meal_for_its_owner_only() {
         // One stand-in server for both Telegram and the AI. It keeps what the bot sent.
@@ -431,6 +492,10 @@ mod tests {
             reply("650\nprotein 30");
             assert_eq!((meals()[0].kcal, meals()[0].protein, meals()[0].carbs), (650.0, 30.0, 58.0));
             assert!(last().1["text"].as_str().unwrap().contains("Day total: 650 kcal"));
+            reply("2 bowls");
+            assert_eq!((meals()[0].portion.as_str(), meals()[0].kcal), ("2 bowls", 1300.0));
+            assert!(last().1["text"].as_str().unwrap().contains("Day total: 1300 kcal"));
+            reply("1 bowl");
             reply("99999");
             assert_eq!(meals()[0].kcal, 650.0, "impossible numbers are refused");
 
