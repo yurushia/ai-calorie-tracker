@@ -9,7 +9,7 @@ Photograph a meal, pick breakfast, lunch, dinner or snack, and an AI model estim
 You need the **Docker Compose Manager** plugin, from the Apps tab. Then paste this into the Unraid terminal:
 
 ```sh
-mkdir -p /mnt/user/appdata/calorie-tracker/data && cd /mnt/user/appdata/calorie-tracker && curl -fsSL https://github.com/yurushia/ai-calorie-tracker/archive/refs/heads/main.tar.gz | tar xz --strip-components=1 && chown -R 10001:10001 data && docker compose up -d --build
+curl -fsSL https://raw.githubusercontent.com/yurushia/ai-calorie-tracker/main/install.sh | sh
 ```
 
 The first build takes a few minutes. Then:
@@ -17,7 +17,7 @@ The first build takes a few minutes. Then:
 1. Open `http://<your server>:28417` straight away and create a password. Until you do, anyone who can reach the page could.
 2. Under **Settings**, add your [Anthropic API key](https://platform.claude.com/settings/keys).
 
-Run the same line again to update. Your meals, settings and backups are in the `data` folder, which updates don't touch. On another Linux server, use any folder you like instead of `/mnt/user/appdata/calorie-tracker`.
+Run the same line again to update. Your meals, settings and backups are in the `data` folder, which updates don't touch. On another Linux server, name a folder by ending the line with `| sudo sh -s -- /your/folder` instead of `| sh`.
 
 To bring meals from another copy of the app, stop both, put its `meals.db` in `data`, then run the line again.
 
