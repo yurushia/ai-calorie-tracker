@@ -1,0 +1,76 @@
+# Calorie tracker
+
+Photograph a meal, pick breakfast, lunch, dinner or snack, and an AI model estimates the calories. You can correct the numbers before saving. It's one small Rust program with a SQLite file, in one container.
+
+**Goal and weight** works out a daily calorie goal from your details and latest weight (Mifflin-St Jeor formula), shows your weight trend, and downloads your meals and weight as spreadsheets. The scanner also reads photos of nutrition labels.
+
+## Install on Unraid
+
+You need the **Docker Compose Manager** plugin, from the Apps tab. Then paste this into the Unraid terminal:
+
+```sh
+mkdir -p /mnt/user/appdata/calorie-tracker/data && cd /mnt/user/appdata/calorie-tracker && curl -fsSL https://github.com/yurushia/ai-calorie-tracker/archive/refs/heads/main.tar.gz | tar xz --strip-components=1 && chown -R 10001:10001 data && docker compose up -d --build
+```
+
+The first build takes a few minutes. Then:
+
+1. Open `http://<your server>:28417` straight away and create a password. Until you do, anyone who can reach the page could.
+2. Under **Settings**, add your [Anthropic API key](https://platform.claude.com/settings/keys).
+
+Run the same line again to update. Your meals, settings and backups are in the `data` folder, which updates don't touch. On another Linux server, use any folder you like instead of `/mnt/user/appdata/calorie-tracker`.
+
+To bring meals from another copy of the app, stop both, put its `meals.db` in `data`, then run the line again.
+
+Everything is set in the app and takes effect without a restart. The password and keys are stored in the database, so keep backups private. A restart signs everyone out.
+
+Forgot the password? This prints a new one and keeps your meals and settings:
+
+```sh
+docker compose run --rm meals /app reset-password
+docker compose restart
+```
+
+Photos are read by Claude Haiku 5.5 through the Anthropic API.
+
+## Telegram bot (optional)
+
+Send meal photos to a Telegram bot instead of opening the app. The app connects out to Telegram, so no port needs opening.
+
+1. In Telegram, send `/newbot` to @BotFather and enter the token in the app under **Settings**.
+2. Message your bot. The app's log (`docker compose logs`) shows your ID. Enter it in **Settings** too.
+
+The bot answers only that account. Only one running copy of the app can use a bot, so make a second bot for testing. Photos sent this way pass through Telegram, and bot chats aren't end-to-end encrypted.
+
+## AI usage
+
+**AI usage** in the menu shows scans, tokens and cost. It works for any model you enter in **Settings**. The app knows the prices of current Claude models. For any other model, or when a price changes, enter the price on the same page.
+
+## Keep it private
+
+The app itself uses plain HTTP. Use it on your home network, through Tailscale, or behind an HTTPS reverse proxy. Don't forward port 28417 to the internet.
+
+Photos are shrunk in the browser, which also removes their location data. A 1024-pixel copy goes to the AI provider, and a 400-pixel copy is kept with the meal.
+
+## Dish list
+
+The AI gets a list of dishes with known calories. To use your own, put a `dishes.txt` in the `data` folder, in the same format as the one here, and restart the app.
+
+The built-in list uses Taiwan FDA food composition data ([data.gov.tw 8543](https://data.gov.tw/dataset/8543), Open Government Data License, version 1.0) and estimates made from USDA FoodData Central ingredients (public domain). Portions are approximate.
+
+## Back up
+
+The app copies its database once a day into a `backups` folder beside it (`/data/backups` in Docker) and keeps the last 7. They hold your password and keys, so keep them private. They're on the same disk, so also use **Download backup** under **Settings** now and then and keep that file somewhere else. A download leaves out your password and keys.
+
+To restore a backup:
+
+```sh
+docker compose stop
+docker compose run --rm -v ./meals-backup.db:/restore.db:ro meals /app restore /restore.db
+docker compose start
+```
+
+For an automatic backup, use `/app restore /data/backups/meals-2026-12-22.db` without the `-v` part. What was there before is kept as `backups/before-restore.db`. After restoring a download, open the app straight away to create a password, then add your keys in **Settings**.
+
+Without Docker, stop the app and run `cargo run --release restore <file>`.
+
+Without Docker, `cargo run --release` starts the app on the same port.

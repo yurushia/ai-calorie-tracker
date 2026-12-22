@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#f4f7f5" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0e1512" media="(prefers-color-scheme: dark)">
+<title>Meals</title>
+<link rel="icon" href="/icon.svg">
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" type="module"></script>
+</head>
+<body>
+<form id="login" class="login" hidden>
+  <img src="/icon.svg" alt="" width="56" height="56">
+  <h1 id="login-title">Sign in</h1>
+  <p id="login-help" class="quiet" hidden>This protects your meals. Use at least 10 characters. Then add your Anthropic API key in Settings to scan photos.</p>
+  <label>Password <input type="password" name="password" autocomplete="current-password" required></label>
+  <label class="check"><input type="checkbox" class="show-password" data-input="password"> Show password</label>
+  <p class="error" role="alert"></p>
+  <button id="login-button" class="primary">Sign in</button>
+</form>
+
+<main id="app" hidden>
+  <header>
+    <button id="prev" class="icon" aria-label="Previous day"><svg viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></svg></button>
+    <h1 id="title"></h1>
+    <button id="next" class="icon" aria-label="Next day"><svg viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></svg></button>
+  </header>
+  <div class="bar"><button id="add" class="primary"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg>Add a meal</button>
+    <details id="menu">
+      <summary aria-label="Menu"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14M5 12h14M5 17h14"/></svg></summary>
+      <div><button id="me-open">Goal and weight</button><button id="usage-open">AI usage</button><button id="settings-open">Settings</button></div>
+    </details>
+  </div>
+
+  <section class="summary" aria-label="Totals">
+    <p class="total"><span id="kcal"></span> kcal</p>
+    <div id="goal" hidden>
+      <progress id="goal-bar" aria-labelledby="goal-text"></progress>
+      <p id="goal-text" class="quiet"></p>
+    </div>
+    <dl id="macros"></dl>
+    <div id="week" class="week"></div>
+    <p id="average" class="quiet"></p>
+  </section>
+
+  <section id="meals" class="meals" aria-label="Meals"></section>
+  <p id="problem" class="error" role="alert"></p>
+</main>
+
+<dialog id="sheet" aria-labelledby="sheet-title">
+  <form id="meal">
+    <div class="sheet-head">
+      <h2 id="sheet-title"></h2>
+      <button type="button" id="close" class="icon" aria-label="Close"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+    </div>
+
+    <fieldset class="categories">
+      <legend class="hidden">Meal</legend>
+      <label><input type="radio" name="category" value="Breakfast">Breakfast</label>
+      <label><input type="radio" name="category" value="Lunch">Lunch</label>
+      <label><input type="radio" name="category" value="Dinner">Dinner</label>
+      <label><input type="radio" name="category" value="Snack">Snack</label>
+    </fieldset>
+
+    <label class="photo">
+      <input type="file" id="file" accept="image/*">
+      <img id="preview" alt="Your meal" hidden>
+      <span id="photo-text"></span>
+    </label>
+
+    <div id="scan-area">
+      <label>Note for the scan, if needed <input id="note" maxlength="300" placeholder="Ate half, chicken not pork"></label>
+      <button type="button" id="scan" class="primary">Estimate calories</button>
+      <button type="button" id="manual" class="plain">Enter it myself</button>
+    </div>
+    <p id="status" class="status" role="status"></p>
+
+    <div id="details" hidden>
+      <label>Food <input name="food" maxlength="200" required></label>
+      <label>Portion <input name="portion" maxlength="200"></label>
+      <div class="numbers">
+        <label class="wide">Calories <input name="kcal" type="number" inputmode="decimal" min="0" max="20000" step="any" required></label>
+        <label>Protein (g) <input name="protein" type="number" inputmode="decimal" min="0" max="2000" step="any"></label>
+        <label>Carbs (g) <input name="carbs" type="number" inputmode="decimal" min="0" max="2000" step="any"></label>
+        <label>Fat (g) <input name="fat" type="number" inputmode="decimal" min="0" max="2000" step="any"></label>
+      </div>
+      <label>Date <input name="day" type="date" required></label>
+      <button class="primary">Save meal</button>
+      <button type="button" id="delete" class="plain danger">Delete meal</button>
+    </div>
+    <p id="sheet-error" class="error" role="alert"></p>
+  </form>
+</dialog>
+
+<dialog id="me" aria-labelledby="me-title">
+  <div class="sheet-head">
+    <h2 id="me-title">Goal and weight</h2>
+    <button type="button" id="me-close" class="icon" aria-label="Close"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+  </div>
+
+  <section>
+    <h3>Weight</h3>
+    <p id="trend" class="quiet"></p>
+    <div id="chart"></div>
+    <form id="weight" class="pair">
+      <label>Weight (kg) <input name="kg" type="number" inputmode="decimal" min="20" max="400" step="any" required></label>
+      <label>Date <input name="day" type="date" required></label>
+      <button class="primary wide-row">Save weight</button>
+    </form>
+    <ul id="weights"></ul>
+  </section>
+
+  <section>
+    <h3>Daily goal</h3>
+    <p id="goal-now"></p>
+    <form id="profile">
+      <div class="pair">
+        <label>Sex, for the formula <select name="sex"><option value="">Choose</option><option value="male">Male</option><option value="female">Female</option></select></label>
+        <label>Birth year <input name="birth_year" type="number" inputmode="numeric" min="1900" max="2100"></label>
+        <label>Height (cm) <input name="height" type="number" inputmode="decimal" min="100" max="250" step="any"></label>
+        <label>I want to <select name="aim"><option value="">Choose</option><option value="lose">Lose weight</option><option value="keep">Stay the same</option><option value="gain">Gain weight</option></select></label>
+      </div>
+      <label>Activity in a normal week <select name="activity"><option value="">Choose</option><option value="low">Mostly sitting</option><option value="light">Exercise 1 to 3 days</option><option value="moderate">Exercise 3 to 5 days</option><option value="high">Exercise 6 or 7 days</option></select></label>
+      <label>Or set your own daily calories <input name="own_goal" type="number" inputmode="numeric" min="800" max="10000" step="any" placeholder="Leave empty to calculate"></label>
+      <button class="primary">Save goal</button>
+    </form>
+  </section>
+
+  <section>
+    <h3>Spreadsheets</h3>
+    <div class="pair"><a href="/api/export/meals.csv" download>Download meals</a><a href="/api/export/weight.csv" download>Download weight</a></div>
+  </section>
+  <p id="me-error" class="error" role="alert"></p>
+</dialog>
+
+<dialog id="usage" aria-labelledby="usage-title">
+  <div class="sheet-head">
+    <h2 id="usage-title">AI usage</h2>
+    <button type="button" id="usage-close" class="icon" aria-label="Close"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+  </div>
+  <section>
+    <p id="usage-cost"></p>
+    <table>
+      <thead><tr><td></td><th scope="col">Scans</th><th scope="col">Tokens in</th><th scope="col">Tokens out</th><th scope="col">Cost</th></tr></thead>
+      <tbody id="usage-rows"></tbody>
+    </table>
+    <p id="usage-note" class="quiet"></p>
+  </section>
+  <section>
+    <h3>Prices</h3>
+    <p class="quiet">US dollars per million tokens, from your AI provider's price list. A new price applies from the next scan.</p>
+    <div id="prices"></div>
+  </section>
+  <p id="usage-error" class="error" role="alert"></p>
+</dialog>
+
+<dialog id="settings" aria-labelledby="settings-title">
+  <div class="sheet-head">
+    <h2 id="settings-title">Settings</h2>
+    <button type="button" id="settings-close" class="icon" aria-label="Close"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+  </div>
+  <form id="options">
+    <section>
+      <h3>Photo scanning</h3>
+      <label>Anthropic API key <input name="ai_key" type="password" autocomplete="new-password"></label>
+      <label>Claude model <input name="ai_model" autocapitalize="none" autocomplete="off" spellcheck="false" required></label>
+    </section>
+    <section>
+      <h3>Telegram bot</h3>
+      <label>Bot token, from @BotFather <input name="telegram_token" type="password" autocomplete="new-password"></label>
+      <label class="check" id="bot-off"><input name="telegram_off" type="checkbox"> Turn the bot off and remove its token</label>
+      <label>Your Telegram ID, a number <input name="telegram_user" inputmode="numeric" autocomplete="off" placeholder="Not set, so the bot answers nobody"></label>
+    </section>
+    <section>
+      <h3>App password</h3>
+      <label>New password <input name="app_password" type="password" autocomplete="new-password" minlength="10" placeholder="Leave empty to keep the current one"></label>
+      <label class="check"><input type="checkbox" class="show-password" data-input="app_password"> Show new password</label>
+      <p class="quiet">Changing it signs out your other devices.</p>
+    </section>
+    <section>
+      <label>Current app password, to confirm <input name="current_password" type="password" autocomplete="current-password" required></label>
+      <button class="primary">Save settings</button>
+      <p id="settings-status" class="status" role="status"></p>
+      <p id="settings-error" class="error" role="alert"></p>
+    </section>
+    <section>
+      <h3>Backup</h3>
+      <p id="last-backup" class="quiet"></p>
+      <a href="/api/export/backup" download>Download backup</a>
+      <p class="quiet">It has your meals, photos, weights and goal, but not your password or keys.</p>
+    </section>
+  </form>
+</dialog>
+</body>
+</html>

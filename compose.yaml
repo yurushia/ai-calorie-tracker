@@ -1,0 +1,10 @@
+services:
+  meals:
+    build: .
+    init: true
+    restart: unless-stopped
+    ports: ["28417:28417"]
+    volumes: ["./data:/data"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
