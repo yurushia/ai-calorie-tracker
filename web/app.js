@@ -420,10 +420,10 @@ const settings = $("settings"), options = $("options");
 async function fillSettings() {
   const saved = await api("/api/settings");
   options.reset();
-  for (const key of ["ai_model", "telegram_user"]) options.elements[key].value = saved[key];
+  for (const key of ["ai_model", "telegram_user", "backup_every"]) options.elements[key].value = saved[key];
   for (const key of ["ai_key", "telegram_token"]) options.elements[key].placeholder = saved[key] ? "Saved. Type to replace it" : "Not set";
   const last = saved.last_backup && new Date(saved.last_backup + "T12:00").toLocaleDateString("en-SG", { day: "numeric", month: "short", year: "numeric" });
-  $("last-backup").textContent = last ? `Backed up automatically every day. Last one: ${last}.` : "No automatic backup yet. If this stays here for an hour, check the server log.";
+  $("last-backup").textContent = last ? `Last automatic backup: ${last}. The latest two are kept.` : "No automatic backup yet. If this stays here for an hour, check the server log.";
   $("bot-off").hidden = !saved.telegram_token;
 }
 

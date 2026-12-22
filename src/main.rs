@@ -157,6 +157,7 @@ struct NewSettings {
     telegram_token: String,
     telegram_user: String,
     telegram_off: bool,
+    backup_every: String,
 }
 
 #[derive(Deserialize)]
@@ -389,15 +390,21 @@ fn copy_db(db: &Connection, to: &FilePath) -> Result<(), AnyError> {
     Ok(fs::rename(unfinished, to)?)
 }
 
-/// Makes today's backup unless it exists, and keeps the newest seven.
-fn daily_backup(db: &Connection) -> Result<(), AnyError> {
+/// Days between automatic backups, as chosen in the settings.
+fn backup_every(db: &Connection) -> rusqlite::Result<String> {
+    db.query_row("SELECT coalesce((SELECT value FROM settings WHERE name = 'BACKUP_EVERY'), '7')", [], |r| r.get(0))
+}
+
+/// Makes a backup if the newest one is old enough, and keeps the newest two.
+fn backup_if_due(db: &Connection) -> Result<(), AnyError> {
+    let due: String = db.query_row("SELECT date('now', '+8 hours', '-' || ? || ' days')", [backup_every(db)?], |r| r.get(0))?;
     let folder = backup_folder(db);
     let file = |day: &str| folder.join(format!("meals-{day}.db"));
-    let today = file(&singapore_day(db)?);
-    if !today.exists() {
-        copy_db(db, &today)?;
+    fs::create_dir_all(&folder)?;
+    if backup_days(&folder)?.last().is_none_or(|newest| *newest <= due) {
+        copy_db(db, &file(&singapore_day(db)?))?;
     }
-    for day in backup_days(&folder)?.iter().rev().skip(7) {
+    for day in backup_days(&folder)?.iter().rev().skip(2) {
         fs::remove_file(file(day))?;
     }
     Ok(())
@@ -501,16 +508,18 @@ async fn login(State(app): Shared, headers: HeaderMap, Json(body): Json<Login>) 
 }
 
 /// The page learns whether a key is saved, never the key itself.
-async fn show_settings(State(app): Shared) -> Json<Value> {
+async fn show_settings(State(app): Shared) -> Result<Json<Value>, Error> {
     let s = app.settings();
-    let folder = backup_folder(&*app.db.lock().await);
-    Json(json!({
+    let db = app.db.lock().await;
+    let folder = backup_folder(&db);
+    Ok(Json(json!({
+        "backup_every": backup_every(&db)?,
         "last_backup": backup_days(&folder).ok().and_then(|days| days.last().cloned()),
         "ai_key": !s.ai_key.is_empty(),
         "ai_model": s.ai_model,
         "telegram_token": !s.telegram_token.is_empty(),
         "telegram_user": s.telegram_user.map(|id| id.to_string()).unwrap_or_default(),
-    }))
+    })))
 }
 
 async fn save_settings(State(app): Shared, headers: HeaderMap, Json(new): Json<NewSettings>) -> Result<impl IntoResponse, Error> {
@@ -573,6 +582,10 @@ async fn save_settings(State(app): Shared, headers: HeaderMap, Json(new): Json<N
         s.telegram_user = id;
         changes.push(("TELEGRAM_USER", user.into()));
     }
+    if !["7", "14"].contains(&new.backup_every.as_str()) {
+        return Err(bad("Choose how often to back up."));
+    }
+    changes.push(("BACKUP_EVERY", new.backup_every));
 
     let all = db.transaction()?;
     for (name, value) in changes {
@@ -927,8 +940,8 @@ async fn main() {
     let backed_up = app.clone();
     std::thread::spawn(move || {
         loop {
-            if let Err(e) = daily_backup(&backed_up.db.blocking_lock()) {
-                eprintln!("couldn't make the daily backup: {e}");
+            if let Err(e) = backup_if_due(&backed_up.db.blocking_lock()) {
+                eprintln!("couldn't make the automatic backup: {e}");
             }
             std::thread::sleep(Duration::from_secs(3600));
         }
@@ -1010,7 +1023,7 @@ mod tests {
     }
 
     #[test]
-    fn backups_are_kept_a_week_and_can_be_restored() {
+    fn backups_follow_the_schedule_and_can_be_restored() {
         let folder = env::temp_dir().join(format!("calorie-backup-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&folder);
         fs::create_dir_all(folder.join("backups")).unwrap();
@@ -1021,14 +1034,25 @@ mod tests {
         save_setting(&db, "AI_KEY", "sk-ant-secret").unwrap();
         save_setting(&db, "AI_MODEL", "a-model").unwrap();
 
-        for day in 1..=8 {
-            fs::write(folder.join(format!("backups/meals-2020-01-0{day}.db")), "old").unwrap();
+        for month in 1..=3 {
+            fs::write(folder.join(format!("backups/meals-2020-0{month}-05.db")), "old").unwrap();
         }
         fs::write(folder.join("backups/mine.db"), "not ours").unwrap();
-        daily_backup(&db).unwrap();
-        daily_backup(&db).unwrap();
-        let days = backup_days(&folder.join("backups")).unwrap();
-        assert_eq!((days.len(), days[0].as_str(), days[6].clone()), (7, "2020-01-03", singapore_day(&db).unwrap()));
+        backup_if_due(&db).unwrap();
+        let days = || backup_days(&folder.join("backups")).unwrap();
+        let ago = |n: i64| db.query_row("SELECT date('now', '+8 hours', '-' || ? || ' days')", [n], |r| r.get::<_, String>(0)).unwrap();
+        assert_eq!(days(), ["2020-03-05".into(), ago(0)]);
+        let age = |from: i64, to: i64| fs::rename(folder.join(format!("backups/meals-{}.db", ago(from))), folder.join(format!("backups/meals-{}.db", ago(to)))).unwrap();
+        age(0, 6);
+        backup_if_due(&db).unwrap();
+        assert_eq!(days(), ["2020-03-05".into(), ago(6)], "weekly unless chosen otherwise");
+        age(6, 13);
+        save_setting(&db, "BACKUP_EVERY", "14").unwrap();
+        backup_if_due(&db).unwrap();
+        assert_eq!(days(), ["2020-03-05".into(), ago(13)]);
+        save_setting(&db, "BACKUP_EVERY", "7").unwrap();
+        backup_if_due(&db).unwrap();
+        assert_eq!(days(), [ago(13), ago(0)]);
         assert!(folder.join("backups/mine.db").exists());
 
         let bytes = backup_to_download(&db).unwrap();
@@ -1047,7 +1071,7 @@ mod tests {
         assert_eq!(foods(&path).0, "Laksa,Eaten after the backup", "a bad file changes nothing");
         drop(db);
         let before = restore(open_db(&path).unwrap(), &file).unwrap();
-        assert_eq!(foods(&path), ("Laksa".into(), "a-model".into()));
+        assert_eq!(foods(&path), ("Laksa".into(), "a-model,7".into()));
         assert_eq!(foods(before.to_str().unwrap()).0, "Laksa,Eaten after the backup");
         fs::remove_dir_all(&folder).unwrap();
     }
@@ -1115,7 +1139,7 @@ mod tests {
 
             let save = |cookie: &str, changes: Value| {
                 let mut body = json!({ "current_password": "test-password", "app_password": "", "ai_key": "", "ai_model": "test-model",
-                    "telegram_token": "", "telegram_user": "", "telegram_off": false });
+                    "telegram_token": "", "telegram_user": "", "telegram_off": false, "backup_every": "14" });
                 body.as_object_mut().unwrap().extend(changes.as_object().unwrap().clone());
                 agent.put(format!("{url}/api/settings")).header("Cookie", cookie).send_json(body).unwrap()
             };
@@ -1128,6 +1152,7 @@ mod tests {
                 (json!({ "ai_key": "12:aB-_" }), 400),
                 (json!({ "ai_key": "sk-ant-x", "telegram_token": "12:typo" }), 400),
                 (json!({ "ai_model": "" }), 400),
+                (json!({ "ai_key": "sk-ant-x", "backup_every": "0" }), 400),
                 (json!({ "telegram_token": "12:a/../b" }), 400),
                 (json!({ "ai_key": "sk-ant-x", "telegram_user": "@han" }), 400),
             ] {
@@ -1141,6 +1166,7 @@ mod tests {
             let s = app.settings();
             assert_eq!((s.ai_key.as_str(), s.telegram_token.as_str(), s.telegram_user), ("sk-ant-new", "12:aB-_", Some(7)));
             let shown = agent.get(format!("{url}/api/settings")).header("Cookie", &fresh).call().unwrap().body_mut().read_to_string().unwrap();
+            assert!(shown.contains(r#""backup_every":"14""#), "{shown}");
             assert!(!shown.contains("sk-ant") && !shown.contains("aB-_") && !shown.contains("a new password"), "{shown}");
             let off = json!({ "current_password": "a new password", "telegram_off": true, "telegram_user": "7" });
             assert_eq!(save(&fresh, off).status().as_u16(), 204);

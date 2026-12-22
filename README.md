@@ -61,7 +61,7 @@ The built-in list uses Taiwan FDA food composition data ([data.gov.tw 8543](http
 
 ## Back up
 
-The app copies its database once a day into a `backups` folder beside it (`/data/backups` in Docker) and keeps the last 7. They hold your password and keys, so keep them private. They're on the same disk, so also use **Download backup** under **Settings** now and then and keep that file somewhere else. A download leaves out your password and keys.
+The app copies its database every week, or every 2 weeks if you choose that under **Settings**, into a `backups` folder beside it (`/data/backups` in Docker) and keeps the last 2. They hold your password and keys, so keep them private. They're on the same disk, so also use **Download backup** under **Settings** now and then and keep that file somewhere else. A download leaves out your password and keys.
 
 To restore a backup:
 

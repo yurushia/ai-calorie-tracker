@@ -180,16 +180,17 @@
       <p class="quiet">Changing it signs out your other devices.</p>
     </section>
     <section>
+      <h3>Backup</h3>
+      <label>Back up automatically <select name="backup_every"><option value="7">Every week</option><option value="14">Every 2 weeks</option></select></label>
+      <p id="last-backup" class="quiet"></p>
+      <a href="/api/export/backup" download>Download backup</a>
+      <p class="quiet">It has your meals, photos, weights and goal, but not your password or keys.</p>
+    </section>
+    <section>
       <label>Current app password, to confirm <input name="current_password" type="password" autocomplete="current-password" required></label>
       <button class="primary">Save settings</button>
       <p id="settings-status" class="status" role="status"></p>
       <p id="settings-error" class="error" role="alert"></p>
-    </section>
-    <section>
-      <h3>Backup</h3>
-      <p id="last-backup" class="quiet"></p>
-      <a href="/api/export/backup" download>Download backup</a>
-      <p class="quiet">It has your meals, photos, weights and goal, but not your password or keys.</p>
     </section>
   </form>
 </dialog>
