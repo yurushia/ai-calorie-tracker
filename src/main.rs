@@ -32,6 +32,14 @@ The user's note overrides what you see, for example `ate half`. State what you h
 in under 20 words. kcal_low and kcal_high are a realistic range. Macros are grams. \
 If there is no food in the photo, return an empty `food` and zeros.";
 
+const EDIT_PROMPT: &str = "You correct one saved meal eaten in Singapore. You get the meal as it is saved now, and what the user says \
+is wrong or missing. Return the whole meal after the correction. Change only what the user's words affect, and copy everything else exactly. \
+If the amount eaten changes, scale kcal and every macro from the saved numbers, and update `portion`. \
+If something was added or left out, add or subtract its calories and macros, and mention it in `portion`. \
+If it was a different dish, rename it and estimate it again, using the reference list if it has that dish. \
+Numbers the user gives are final. In `assumptions`, say what you changed, in under 20 words. \
+If the user's words don't ask for a change to the food, amount or numbers, return an empty `food` and zeros.";
+
 const JPEG: &str = "data:image/jpeg;base64,";
 
 struct App {
@@ -740,6 +748,25 @@ async fn save_price(State(app): Shared, Json(price): Json<Price>) -> Result<Stat
 }
 
 fn ask_ai(app: &App, saved: &str, scan: &Scan) -> Result<Estimate, String> {
+    let system = format!("{PROMPT}\n\nReference dishes:\n{}\nThe user's saved meals:\n{saved}", app.dishes);
+    let content = json!([
+        { "type": "image", "source": {
+            "type": "base64", "media_type": "image/jpeg", "data": scan.photo.trim_start_matches(JPEG)
+        }},
+        { "type": "text", "text": format!("Note from the user: {}", if scan.note.is_empty() { "none" } else { &scan.note }) }
+    ]);
+    estimate(app, system, content)?.ok_or_else(|| "No food found in that photo. Try another, or enter the meal yourself.".into())
+}
+
+/// Corrects a saved meal from what the user typed. Nothing if they didn't ask for a change.
+fn ask_ai_to_edit(app: &App, meal: &Meal, words: &str) -> Result<Option<Estimate>, String> {
+    let system = format!("{EDIT_PROMPT}\n\nReference dishes:\n{}", app.dishes);
+    let now = json!({ "food": meal.food, "portion": meal.portion, "kcal": meal.kcal, "protein": meal.protein, "carbs": meal.carbs, "fat": meal.fat });
+    estimate(app, system, json!(format!("Saved meal: {now}\nThe user says: {words}")))
+}
+
+/// One paid request. Nothing if the AI answered that there is no food.
+fn estimate(app: &App, system: String, content: Value) -> Result<Option<Estimate>, String> {
     let settings = app.settings();
     if settings.ai_key.is_empty() {
         return Err("Photo scanning needs an Anthropic API key. Add it in Settings.".into());
@@ -757,13 +784,8 @@ fn ask_ai(app: &App, saved: &str, scan: &Scan) -> Result<Estimate, String> {
         "output_config": { "format": { "type": "json_schema", "schema": {
             "type": "object", "properties": fields, "required": required, "additionalProperties": false
         }}},
-        "system": format!("{PROMPT}\n\nReference dishes:\n{}\nThe user's saved meals:\n{saved}", app.dishes),
-        "messages": [{ "role": "user", "content": [
-            { "type": "image", "source": {
-                "type": "base64", "media_type": "image/jpeg", "data": scan.photo.trim_start_matches(JPEG)
-            }},
-            { "type": "text", "text": format!("Note from the user: {}", if scan.note.is_empty() { "none" } else { &scan.note }) }
-        ]}]
+        "system": system,
+        "messages": [{ "role": "user", "content": content }]
     });
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(90)))
@@ -802,12 +824,12 @@ fn ask_ai(app: &App, saved: &str, scan: &Scan) -> Result<Estimate, String> {
         return Err("The AI's answer couldn't be read. Try again, or enter the meal yourself.".into());
     };
     if found.food.trim().is_empty() {
-        return Err("No food found in that photo. Try another, or enter the meal yourself.".into());
+        return Ok(None);
     }
     // The AI can write more than the database accepts.
     found.food = found.food.chars().take(200).collect();
     found.portion = found.portion.chars().take(200).collect();
-    Ok(found)
+    Ok(Some(found))
 }
 
 async fn scan(State(app): Shared, Json(scan): Json<Scan>) -> Result<Json<Estimate>, Error> {
