@@ -9,7 +9,7 @@ const mealAt = time => ["Breakfast", "Lunch", "Dinner"].find((_, i) => {
   const [from, to] = mealTimes.slice(i * 2);
   return from < to ? from <= time && time < to : from <= time || time < to;
 }) ?? "Snack";
-let today = iso(new Date()), day = today, shown = day, resume = null, editing = null, photo = "", large = "", opened = 0;
+let today = iso(new Date()), day = today, shown = day, resume = null, editing = null, photo = "", large = "", opened = 0, scanned = null;
 
 function el(tag, props = {}, ...children) {
   const node = Object.assign(document.createElement(tag), props);
@@ -173,6 +173,7 @@ function setStatus(text, busy = false) {
 }
 
 function setScanned(done) {
+  if (!done) scanned = null;
   $("details").hidden = !done;
   $("manual").hidden = done;
   $("scan").textContent = done ? "Estimate again" : "Estimate calories";
@@ -248,6 +249,7 @@ $("scan").onclick = async () => {
     if (sheet !== opened) return;
     fill(found);
     setScanned(true);
+    scanned = { ...found, shown: field.kcal.value };
     setStatus([
       `Likely ${show(found.kcal_low)} to ${show(found.kcal_high)} kcal.`,
       found.matched && `Based on ${found.matched}.`,
@@ -284,6 +286,13 @@ form.onsubmit = async e => {
   const meal = { photo };
   for (const key of ["day", "category", "food", "portion"]) meal[key] = field[key].value.trim();
   for (const key of ["kcal", "protein", "carbs", "fat"]) meal[key] = Number(field[key].value);
+  if (!editing) {
+    // Remember the scan's foods, or the user's own number if they typed one.
+    const mine = { name: meal.food, amount: meal.portion, kcal: meal.kcal, source: "user" };
+    if (!scanned) meal.learn = [mine];
+    else if (field.kcal.value !== scanned.shown) meal.learn = [...scanned.learn.slice(1), mine];
+    else meal.learn = scanned.learn.slice(meal.food === scanned.food.trim() ? 0 : 1);
+  }
   await change(() => api(editing ? `/api/meals/${editing.id}` : "/api/meals", editing ? "PUT" : "POST", meal), meal.day);
 };
 
@@ -423,11 +432,18 @@ $("usage-close").onclick = () => $("usage").close();
 
 const settings = $("settings"), options = $("options");
 
+function showLean() {
+  const percent = Number(options.elements.lean.value);
+  $("lean-example").textContent = `${percent}%: a meal of 750 to 1,200 kcal counts as ${show(750 + percent / 100 * 450)}.`;
+}
+options.elements.lean.oninput = showLean;
+
 async function fillSettings() {
   const saved = await api("/api/settings");
   options.reset();
-  for (const key of ["ai_model", "telegram_user", "backup_every"]) options.elements[key].value = saved[key];
+  for (const key of ["ai_model", "telegram_user", "backup_every", "lean"]) options.elements[key].value = saved[key];
   for (const key of ["ai_key", "telegram_token"]) options.elements[key].placeholder = saved[key] ? "Saved. Type to replace it" : "Not set";
+  showLean();
   mealTimes = saved.meal_times;
   options.elements.meal_times.forEach((input, i) => input.value = mealTimes[i]);
   const last = saved.last_backup && new Date(saved.last_backup + "T12:00").toLocaleDateString("en-SG", { day: "numeric", month: "short", year: "numeric" });
@@ -459,6 +475,60 @@ options.onsubmit = async e => {
     $("settings-error").textContent = err.message;
   }
   button.disabled = false;
+};
+
+const foods = $("foods");
+
+async function loadFoods() {
+  const all = await api("/api/foods");
+  $("food-list").replaceChildren(...all.map(f => {
+    const amount = el("input", { value: f.amount, maxLength: 200, autocomplete: "off", ariaLabel: `Amount of ${f.name}` });
+    const kcal = el("input", { type: "number", inputMode: "decimal", min: 0, max: 20000, step: "any", required: true, value: Math.round(f.kcal * 10) / 10, ariaLabel: `Calories in ${f.name}` });
+    const remove = el("button", { type: "button", className: "danger", textContent: "Delete", ariaLabel: `Delete ${f.name}` });
+    remove.onclick = () => changeFood(() => api(`/api/foods/${f.id}`, "DELETE"), `Deleted ${f.name}.`);
+    const row = el("form", { className: "food" },
+      el("p", {}, el("b", { textContent: f.name }), el("span", { className: "quiet", textContent: { user: "Your number", label: "From a label", guess: "AI's guess" }[f.source] })),
+      remove, amount, kcal, el("button", { className: "soft", textContent: "Save", ariaLabel: `Save ${f.name}` }));
+    row.dataset.name = f.name.toLowerCase();
+    row.onsubmit = e => {
+      e.preventDefault();
+      changeFood(() => api("/api/foods", "PUT", { name: f.name, amount: amount.value.trim(), kcal: Number(kcal.value) }), `Saved ${f.name}.`);
+    };
+    return row;
+  }));
+  searchFoods();
+}
+
+function searchFoods() {
+  const wanted = $("food-search").value.trim().toLowerCase(), rows = [...$("food-list").children];
+  for (const row of rows) row.hidden = !row.dataset.name.includes(wanted);
+  $("foods-empty").textContent = rows.some(r => !r.hidden) ? "" : rows.length ? "No food has that name." : "Nothing yet. Foods appear here after you log a meal.";
+}
+$("food-search").oninput = searchFoods;
+
+async function changeFood(request, done) {
+  $("foods-status").textContent = $("foods-error").textContent = "";
+  try {
+    await request();
+    await loadFoods();
+    $("foods-status").textContent = done;
+    return true;
+  } catch (err) {
+    $("foods-error").textContent = err.message;
+  }
+}
+
+$("foods-open").onclick = async () => {
+  $("food-search").value = "";
+  if (await changeFood(() => {}, "")) foods.showModal();
+  else $("settings-error").textContent = $("foods-error").textContent;
+};
+$("foods-close").onclick = () => foods.close();
+
+$("food-add").onsubmit = async e => {
+  e.preventDefault();
+  const { name, amount, kcal } = Object.fromEntries(new FormData($("food-add")));
+  if (await changeFood(() => api("/api/foods", "PUT", { name: name.trim(), amount: amount.trim(), kcal: Number(kcal) }), `Saved ${name.trim()}.`)) $("food-add").reset();
 };
 
 async function change(request, date) {

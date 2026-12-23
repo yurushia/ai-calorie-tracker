@@ -25,7 +25,7 @@ const PROMPT: &str = "You estimate calories for meals eaten in Singapore, from o
 Name the dish as a local would. Judge the portion from the plate, bowl and cutlery. Count everything visible, \
 including drinks, sauces and sides, and allow for cooking oil and coconut milk you cannot see. \
 If a dish in the reference lists matches, start from its calories, adjust for the visible portion and toppings, \
-and put its name in `matched`; otherwise leave `matched` empty. Prefer the user's own saved meals. \
+and put its name in `matched`; otherwise leave `matched` empty. The user's foods come before the reference dishes: when a food is one of them, use exactly its name, and change its calories only for the amount. \
 If the photo shows a nutrition label, copy its numbers instead of estimating: use the per-serving column, \
 multiply by the servings eaten if the note says so, otherwise assume one serving, and say which in `portion`. \
 The user's note overrides what you see, for example `ate half`. State what you had to assume in `assumptions`, \
@@ -34,7 +34,9 @@ In `items`, list each part of the meal once with its amount and calories: every 
 such as rice, each kind of meat or stick, each topping, sauce or drink. If the reference lists have a part, use its calories. \
 Count hidden oil in the part it is in. A dish that can't be separated is one item. At most 20 items, and they must add up to kcal. \
 kcal is your best estimate, and kcal_low and kcal_high are a realistic range around it. \
-If the calories come from a label or the user's note, set all three to the same number. Macros are grams. \
+If the calories come from a label or the user's note, set all three to the same number. \
+`source` says where the calories come from, for the whole meal and for each item: `user` if the note states them, `label` if you read them \
+on a label, `food` if they come from one of the user's foods marked exact, and otherwise `guess`. Macros are grams. \
 If there is no food in the photo, return an empty `food` and zeros.";
 
 const EDIT_PROMPT: &str = "You correct one saved meal eaten in Singapore. You get the meal as it is saved now, and what the user says \
@@ -42,8 +44,9 @@ is wrong or missing. Return the whole meal after the correction. Change only wha
 If the amount eaten changes, scale kcal and every macro from the saved numbers, and update `portion`. \
 If something was added or left out, add or subtract its calories and macros, and mention it in `portion`. \
 If it was a different dish, rename it and estimate it again, using the reference list if it has that dish. \
-Numbers the user gives are final. If you have to estimate something, choose a number on the high side. Correct `items`, its parts, in the same way, so that they add up to the new kcal. \
+Numbers the user gives are final. Correct `items`, its parts, in the same way, so that they add up to the new kcal. \
 If `items` is empty, split the corrected meal into its parts. In `assumptions`, say what you changed, in under 20 words. \
+`source` is `user` for the meal if the user states its total, and for an item if the user states its calories. Copy the other items' sources, and use `guess` for the rest. \
 If the user's words don't ask for a change to the food, amount or numbers, return an empty `food` and zeros.";
 
 const JPEG: &str = "data:image/jpeg;base64,";
@@ -123,14 +126,41 @@ struct Estimate {
     assumptions: String,
     #[serde(default)]
     items: Vec<Item>,
+    #[serde(default = "guess")]
+    source: String,
+    /// What to remember once the meal is saved, as the AI estimated it. Leaning first would make the same dish drift.
+    #[serde(default, skip_deserializing)]
+    learn: Vec<Item>,
 }
 
-/// One part of a meal, such as the rice.
-#[derive(Serialize, Deserialize)]
+fn guess() -> String {
+    "guess".into()
+}
+
+/// One part of a meal, such as the rice, or a food to remember.
+#[derive(Clone, Serialize, Deserialize)]
 struct Item {
     name: String,
     amount: String,
     kcal: f64,
+    /// `user`, `label` or `guess`. The AI also answers `food` for one the app already knows exactly.
+    #[serde(default = "guess")]
+    source: String,
+}
+
+impl Item {
+    fn is_valid(&self) -> bool {
+        (1..=200).contains(&self.name.trim().chars().count()) && self.amount.chars().count() <= 200 && (0.0..=20000.0).contains(&self.kcal)
+    }
+}
+
+/// A meal from the web page, with what to remember from it.
+#[derive(Deserialize)]
+struct NewMeal {
+    #[serde(flatten)]
+    meal: Meal,
+    #[serde(default)]
+    learn: Vec<Item>,
 }
 
 /// Everything is optional: someone may only want to type in their own goal.
@@ -175,6 +205,7 @@ struct NewSettings {
     telegram_off: bool,
     backup_every: String,
     meal_times: [String; 6],
+    lean: String,
 }
 
 #[derive(Deserialize)]
@@ -192,6 +223,7 @@ struct Range {
 
 fn open_db(path: &str) -> rusqlite::Result<Connection> {
     let db = Connection::open(path)?;
+    let learned: bool = db.query_row("SELECT count(*) FROM sqlite_schema WHERE name = 'foods'", [], |r| r.get(0))?;
     db.execute_batch(
         "PRAGMA foreign_keys = ON;
         CREATE TABLE IF NOT EXISTS meals (
@@ -236,6 +268,14 @@ fn open_db(path: &str) -> rusqlite::Result<Connection> {
         CREATE TRIGGER IF NOT EXISTS old_breakdown AFTER UPDATE ON meals
         WHEN old.food <> new.food OR old.portion <> new.portion OR old.kcal <> new.kcal
         BEGIN DELETE FROM breakdowns WHERE meal = old.id; END;
+        CREATE TABLE IF NOT EXISTS foods (
+            id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL UNIQUE COLLATE NOCASE CHECK (length(trim(name)) BETWEEN 1 AND 200),
+            amount TEXT NOT NULL CHECK (length(amount) <= 200),
+            kcal REAL NOT NULL CHECK (kcal BETWEEN 0 AND 20000),
+            source TEXT NOT NULL CHECK (source IN ('user', 'label', 'guess')),
+            used INTEGER NOT NULL DEFAULT (unixepoch())
+        );
         CREATE TABLE IF NOT EXISTS scans (
             at INTEGER NOT NULL DEFAULT (unixepoch()),
             model TEXT NOT NULL,
@@ -249,6 +289,14 @@ fn open_db(path: &str) -> rusqlite::Result<Connection> {
             output REAL NOT NULL CHECK (output BETWEEN 0 AND 10000)
         );",
     )?;
+    if !learned {
+        // Start from the meals logged before the app remembered foods.
+        db.execute(
+            "INSERT OR IGNORE INTO foods (name, amount, kcal, source)
+            SELECT trim(food), portion, kcal, 'guess' FROM (SELECT food, portion, kcal, max(id) FROM meals GROUP BY food)",
+            [],
+        )?;
+    }
     Ok(db)
 }
 
@@ -568,6 +616,7 @@ async fn show_settings(State(app): Shared) -> Result<Json<Value>, Error> {
     Ok(Json(json!({
         "backup_every": backup_every(&db)?,
         "meal_times": meal_times(&db)?,
+        "lean": setting_or(&db, "LEAN", "75")?,
         "last_backup": backup_days(&folder).ok().and_then(|days| days.last().cloned()),
         "ai_key": !s.ai_key.is_empty(),
         "ai_model": s.ai_model,
@@ -644,6 +693,8 @@ async fn save_settings(State(app): Shared, headers: HeaderMap, Json(new): Json<N
         return Err(bad("Meal times can't overlap, and each needs a different start and end."));
     }
     changes.push(("MEAL_TIMES", new.meal_times.join(" ")));
+    let lean = new.lean.parse::<u8>().ok().filter(|percent| *percent <= 100).ok_or_else(|| bad("Choose an estimate between 0% and 100%."))?;
+    changes.push(("LEAN", lean.to_string()));
 
     let all = db.transaction()?;
     for (name, value) in changes {
@@ -725,21 +776,83 @@ fn read_items(db: &Connection, meal: i64) -> rusqlite::Result<Vec<Item>> {
     Ok(items.and_then(|items| serde_json::from_str(&items).ok()).unwrap_or_default())
 }
 
-/// Makes the parts add up to the meal's calories. The AI's own sum can be a little off.
+/// Makes the parts add up to the meal's calories, by changing the guessed ones if there are any.
 fn fit_items(items: &mut Vec<Item>, kcal: f64) {
     items.retain(|i| !i.name.trim().is_empty() && i.kcal >= 0.0);
     items.truncate(25); // a Telegram message has a size limit
     let sum: f64 = items.iter().map(|i| i.kcal).sum();
+    let guessed: f64 = items.iter().filter(|i| i.source == "guess").map(|i| i.kcal).sum();
     if sum == 0.0 && kcal > 0.0 {
         items.clear();
     }
+    let only_guesses = guessed > 0.0 && kcal > sum - guessed;
+    let by = if only_guesses { (kcal - (sum - guessed)) / guessed } else if sum > 0.0 { kcal / sum } else { 1.0 };
     for item in items {
         item.name = item.name.trim().chars().take(60).collect();
         item.amount = item.amount.trim().chars().take(40).collect();
-        if sum > 0.0 {
-            item.kcal *= kcal / sum;
+        if !only_guesses || item.source == "guess" {
+            item.kcal *= by;
         }
     }
+}
+
+/// Remembers the calories of foods. A guess never replaces what is already known.
+fn learn(db: &Connection, foods: &[Item]) -> rusqlite::Result<()> {
+    for f in foods.iter().filter(|f| f.is_valid()) {
+        let known = db.execute("UPDATE foods SET used = unixepoch() WHERE name = ?", [f.name.trim()])? > 0;
+        match f.source.as_str() {
+            "user" | "label" => db.execute(
+                "INSERT INTO foods (name, amount, kcal, source) VALUES (?, ?, ?, ?)
+                ON CONFLICT (name) DO UPDATE SET amount = excluded.amount, kcal = excluded.kcal, source = excluded.source",
+                params![f.name.trim(), f.amount, f.kcal, f.source],
+            )?,
+            "guess" if !known => db.execute(
+                "INSERT INTO foods (name, amount, kcal, source) VALUES (?, ?, ?, 'guess')",
+                params![f.name.trim(), f.amount, f.kcal],
+            )?,
+            _ => 0,
+        };
+    }
+    Ok(())
+}
+
+/// The foods the user had most recently, as reference for the AI.
+fn user_foods(db: &Connection) -> rusqlite::Result<String> {
+    let lines = db
+        .prepare("SELECT name, amount, kcal, source FROM foods ORDER BY used DESC, id DESC LIMIT 200")?
+        .query_map([], |r| {
+            let sure = if r.get::<_, String>(3)? == "guess" { "guess" } else { "exact" };
+            Ok(format!("{} | {} | {:.0} kcal | {sure}", r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(lines.join("\n"))
+}
+
+async fn list_foods(State(app): Shared) -> Result<Json<Value>, Error> {
+    let db = app.db.lock().await;
+    let foods = db
+        .prepare("SELECT id, name, amount, kcal, source FROM foods ORDER BY name")?
+        .query_map([], |r| {
+            Ok(json!({ "id": r.get::<_, i64>(0)?, "name": r.get::<_, String>(1)?, "amount": r.get::<_, String>(2)?,
+                "kcal": r.get::<_, f64>(3)?, "source": r.get::<_, String>(4)? }))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Json(json!(foods)))
+}
+
+/// Adds a food, or changes the one with that name.
+async fn save_food(State(app): Shared, Json(mut food): Json<Item>) -> Result<StatusCode, Error> {
+    if !food.is_valid() {
+        return Err(Error(StatusCode::BAD_REQUEST, "Check the name and calories.".into()));
+    }
+    food.source = "user".into();
+    learn(&*app.db.lock().await, &[food])?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn remove_food(State(app): Shared, Path(id): Path<i64>) -> Result<StatusCode, Error> {
+    app.db.lock().await.execute("DELETE FROM foods WHERE id = ?", [id])?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 fn update_meal(db: &Connection, id: i64, m: &Meal) -> rusqlite::Result<usize> {
@@ -749,25 +862,26 @@ fn update_meal(db: &Connection, id: i64, m: &Meal) -> rusqlite::Result<usize> {
     )
 }
 
-/// The user's latest different meals, as reference for the AI.
-fn saved_meals(db: &Connection) -> rusqlite::Result<String> {
-    let lines = db
-        .prepare("SELECT food, portion, kcal, max(id) FROM meals GROUP BY food ORDER BY max(id) DESC LIMIT 50")?
-        .query_map([], |r| {
-            Ok(format!("{} | {} | {:.0} kcal", r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(lines.join("\n"))
-}
-
-async fn add(State(app): Shared, Json(m): Json<Meal>) -> Result<StatusCode, Error> {
-    insert_meal(&*app.db.lock().await, &m)?;
+async fn add(State(app): Shared, Json(new): Json<NewMeal>) -> Result<StatusCode, Error> {
+    let mut db = app.db.lock().await;
+    let both = db.transaction()?;
+    insert_meal(&both, &new.meal)?;
+    learn(&both, &new.learn)?;
+    both.commit()?;
     Ok(StatusCode::CREATED)
 }
 
 async fn update(State(app): Shared, Path(id): Path<i64>, Json(m): Json<Meal>) -> Result<StatusCode, Error> {
-    let changed = update_meal(&*app.db.lock().await, id, &m)?;
-    Ok(if changed == 1 { StatusCode::NO_CONTENT } else { StatusCode::NOT_FOUND })
+    let mut db = app.db.lock().await;
+    let both = db.transaction()?;
+    let before: Option<f64> = both.query_row("SELECT kcal FROM meals WHERE id = ?", [id], |r| r.get(0)).optional()?;
+    let Some(before) = before else { return Ok(StatusCode::NOT_FOUND) };
+    update_meal(&both, id, &m)?;
+    if (before - m.kcal).abs() > 0.1 { // the page rounds to one decimal
+        learn(&both, &[Item { name: m.food, amount: m.portion, kcal: m.kcal, source: "user".into() }])?;
+    }
+    both.commit()?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn remove(State(app): Shared, Path(id): Path<i64>) -> Result<StatusCode, Error> {
@@ -848,8 +962,8 @@ async fn save_price(State(app): Shared, Json(price): Json<Price>) -> Result<Stat
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn ask_ai(app: &App, saved: &str, scan: &Scan) -> Result<Estimate, String> {
-    let system = format!("{PROMPT}\n\nReference dishes:\n{}\nThe user's saved meals:\n{saved}", app.dishes);
+fn ask_ai(app: &App, foods: &str, scan: &Scan) -> Result<Estimate, String> {
+    let system = format!("{PROMPT}\n\nReference dishes:\n{}\nThe user's foods:\n{foods}", app.dishes);
     let content = json!([
         { "type": "image", "source": {
             "type": "base64", "media_type": "image/jpeg", "data": scan.photo.trim_start_matches(JPEG)
@@ -857,31 +971,41 @@ fn ask_ai(app: &App, saved: &str, scan: &Scan) -> Result<Estimate, String> {
         { "type": "text", "text": format!("Note from the user: {}", if scan.note.is_empty() { "none" } else { &scan.note }) }
     ]);
     let mut found = estimate(app, system, content)?.ok_or("No food found in that photo. Try another, or enter the meal yourself.")?;
-    // Saved meals are already on the high side, or the user's own numbers. Raising them again would inflate a dish each time it's eaten.
-    let matched = found.matched.trim().to_lowercase();
-    let known = |line: &str| line.split(" | ").next().is_some_and(|food| !food.is_empty() && matched.starts_with(&food.to_lowercase()));
-    if !saved.lines().any(known) {
-        raise(&mut found);
-    }
+    let percent = setting_or(&app.db.blocking_lock(), "LEAN", "75").map_err(|e| Error::from(e).1)?;
+    lean(&mut found, percent.parse().unwrap_or(75.0));
     Ok(found)
 }
 
-/// People tend to eat more than a photo shows, so meals count at three quarters of the way up the likely range.
-fn raise(found: &mut Estimate) {
-    let high = (found.kcal_low + 0.75 * (found.kcal_high - found.kcal_low)).round();
-    if found.kcal <= 0.0 || high <= found.kcal || found.kcal_low > found.kcal {
+/// Moves an estimate to where the user wants it in its likely range: 0 is the lowest, 100 the highest.
+/// Numbers the user or a label gave stay as they are.
+fn lean(found: &mut Estimate, percent: f64) {
+    let (low, high) = (found.kcal_low, found.kcal_high);
+    if found.source != "guess" || found.kcal <= 0.0 || low >= high || !(low..=high).contains(&found.kcal) {
         return;
     }
-    let by = high / found.kcal;
-    found.kcal = high;
-    for n in [&mut found.protein, &mut found.carbs, &mut found.fat].into_iter().chain(found.items.iter_mut().map(|i| &mut i.kcal)) {
-        *n *= by;
+    let target = (low + percent / 100.0 * (high - low)).round();
+    let known: f64 = found.items.iter().filter(|i| i.source != "guess").map(|i| i.kcal).sum();
+    if target <= known || !found.items.is_empty() && found.items.iter().all(|i| i.source != "guess") {
+        return;
     }
+    for n in [&mut found.protein, &mut found.carbs, &mut found.fat] {
+        *n *= target / found.kcal;
+    }
+    found.kcal = target;
+    fit_items(&mut found.items, target);
 }
 
 /// Corrects a saved meal from what the user typed. Nothing if they didn't ask for a change.
 fn ask_ai_to_edit(app: &App, meal: &Meal, items: &[Item], words: &str) -> Result<Option<Estimate>, String> {
-    let system = format!("{EDIT_PROMPT}\n\nReference dishes:\n{}", app.dishes);
+    let (foods, percent) = {
+        let db = app.db.blocking_lock();
+        (user_foods(&db).map_err(|e| Error::from(e).1)?, setting_or(&db, "LEAN", "75").map_err(|e| Error::from(e).1)?)
+    };
+    let system = format!(
+        "{EDIT_PROMPT}\n\nIf you have to estimate something, choose the number {percent}% of the way up its realistic range.\n\n\
+        Reference dishes:\n{}\nThe user's foods, which come first:\n{foods}",
+        app.dishes
+    );
     let now = json!({ "food": meal.food, "portion": meal.portion, "kcal": meal.kcal, "protein": meal.protein, "carbs": meal.carbs, "fat": meal.fat, "items": items });
     estimate(app, system, json!(format!("Saved meal: {now}\nThe user says: {words}")))
 }
@@ -894,12 +1018,13 @@ fn estimate(app: &App, system: String, content: Value) -> Result<Option<Estimate
     }
     let text = json!({ "type": "string" });
     let number = json!({ "type": "number" });
+    let source = json!({ "type": "string", "enum": ["user", "label", "food", "guess"] });
     let fields = json!({
         "food": text, "portion": text, "kcal": number, "kcal_low": number, "kcal_high": number,
-        "protein": number, "carbs": number, "fat": number, "matched": text, "assumptions": text,
+        "protein": number, "carbs": number, "fat": number, "matched": text, "assumptions": text, "source": source,
         "items": { "type": "array", "items": {
-            "type": "object", "properties": { "name": text, "amount": text, "kcal": number },
-            "required": ["name", "amount", "kcal"], "additionalProperties": false
+            "type": "object", "properties": { "name": text, "amount": text, "kcal": number, "source": source },
+            "required": ["name", "amount", "kcal", "source"], "additionalProperties": false
         }}
     });
     let required: Vec<_> = fields.as_object().unwrap().keys().collect();
@@ -955,6 +1080,10 @@ fn estimate(app: &App, system: String, content: Value) -> Result<Option<Estimate
     found.food = found.food.chars().take(200).collect();
     found.portion = found.portion.chars().take(200).collect();
     fit_items(&mut found.items, found.kcal);
+    found.learn = vec![Item { name: found.food.clone(), amount: found.portion.clone(), kcal: found.kcal, source: found.source.clone() }];
+    if found.items.len() > 1 {
+        found.learn.extend(found.items.iter().cloned());
+    }
     Ok(Some(found))
 }
 
@@ -962,8 +1091,8 @@ async fn scan(State(app): Shared, Json(scan): Json<Scan>) -> Result<Json<Estimat
     if !scan.photo.starts_with(JPEG) {
         return Err(Error(StatusCode::BAD_REQUEST, "That isn't a photo the scanner can read.".into()));
     }
-    let saved = saved_meals(&*app.db.lock().await)?;
-    let estimate = tokio::task::spawn_blocking(move || ask_ai(&app, &saved, &scan))
+    let foods = user_foods(&*app.db.lock().await)?;
+    let estimate = tokio::task::spawn_blocking(move || ask_ai(&app, &foods, &scan))
         .await
         .map_err(|e| Error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| Error(StatusCode::BAD_GATEWAY, e))?;
@@ -991,6 +1120,8 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/meals", get(list).post(add))
         .route("/api/meals/{id}", put(update).delete(remove))
         .route("/api/scan", post(scan))
+        .route("/api/foods", get(list_foods).put(save_food))
+        .route("/api/foods/{id}", delete(remove_food))
         .route("/api/me", get(me).put(save_me))
         .route("/api/weights", put(save_weight))
         .route("/api/weights/{day}", delete(remove_weight))
@@ -1103,8 +1234,8 @@ mod tests {
             assert_eq!(content[1]["text"], "Note from the user: ate half");
             let estimate = json!({
                 "food": "Laksa", "portion": "Half a bowl", "kcal": 300, "kcal_low": 200, "kcal_high": 400,
-                "protein": 9, "carbs": 30, "fat": 16, "matched": "laksa ", "assumptions": "",
-                "items": [{ "name": "Noodles", "amount": "1 bowl", "kcal": 200 }, { "name": "Prawns", "amount": "3", "kcal": 100 }]
+                "protein": 9, "carbs": 30, "fat": 16, "matched": "", "assumptions": "",
+                "items": [{ "name": "Noodles", "amount": "1 bowl", "kcal": 200 }, { "name": "Prawns", "amount": "3", "kcal": 100, "source": "user" }]
             });
             let blocks = json!([{ "type": "thinking", "thinking": "" }, { "type": "text", "text": estimate.to_string() }]);
             (StatusCode::OK, Json(json!({ "content": blocks, "usage": { "input_tokens": 21_000, "output_tokens": 500 } })))
@@ -1116,9 +1247,11 @@ mod tests {
             let scan = Scan { photo: format!("{JPEG}abcd"), note: "ate half".into() };
             let found = ask_ai(&app, "My usual laksa", &scan).unwrap();
             assert_eq!((found.food.as_str(), found.kcal, found.protein), ("Laksa", 350.0, 10.5), "three quarters of the way up the range");
-            assert_eq!(found.items.iter().map(|i| i.kcal.round()).collect::<Vec<_>>(), [233.0, 117.0]);
-            let again = ask_ai(&app, "My usual laksa | 1 bowl | 590 kcal\nLaksa | 1 bowl | 350 kcal", &scan).unwrap();
-            assert_eq!(again.kcal, 300.0, "a meal matched to a saved one isn't raised again");
+            assert_eq!(found.items.iter().map(|i| i.kcal.round()).collect::<Vec<_>>(), [250.0, 100.0], "the user's number stays");
+            assert_eq!(found.learn.iter().map(|f| f.kcal).collect::<Vec<_>>(), [300.0, 200.0, 100.0], "remembered as estimated");
+            save_setting(&app.db.blocking_lock(), "LEAN", "0").unwrap();
+            let again = ask_ai(&app, "My usual laksa", &scan).unwrap();
+            assert_eq!(again.kcal, 200.0, "0% is the lowest");
             app.settings.write().unwrap().ai_key = "wrong".into();
             assert!(ask_ai(&app, "", &scan).err().unwrap().contains("rejected the API key"));
             let used = read_usage(&app.db.blocking_lock(), "test-model").unwrap();
@@ -1243,7 +1376,7 @@ mod tests {
             };
             let meals = "/api/meals?day=2026-12-22&from=2026-12-21&to=2026-12-27";
             // The last one stands for a route added later.
-            for path in [meals, "/api/meals/1", "/api/scan", "/api/me", "/api/usage", "/api/settings", "/api/export/meals.csv", "/api/export/backup", "/api/not-written-yet"] {
+            for path in [meals, "/api/meals/1", "/api/scan", "/api/me", "/api/usage", "/api/settings", "/api/foods", "/api/foods/1", "/api/export/meals.csv", "/api/export/backup", "/api/not-written-yet"] {
                 assert_eq!(get(path, ""), 401, "{path}");
                 assert_eq!(get(path, "session=wrong"), 401, "{path}");
             }
@@ -1257,7 +1390,7 @@ mod tests {
             let save = |cookie: &str, changes: Value| {
                 let mut body = json!({ "current_password": "test-password", "app_password": "", "ai_key": "", "ai_model": "test-model",
                     "telegram_token": "", "telegram_user": "", "telegram_off": false, "backup_every": "14",
-                    "meal_times": ["06:00", "10:00", "11:30", "14:00", "18:00", "21:00"] });
+                    "meal_times": ["06:00", "10:00", "11:30", "14:00", "18:00", "21:00"], "lean": "100" });
                 body.as_object_mut().unwrap().extend(changes.as_object().unwrap().clone());
                 agent.put(format!("{url}/api/settings")).header("Cookie", cookie).send_json(body).unwrap()
             };
@@ -1271,6 +1404,7 @@ mod tests {
                 (json!({ "ai_key": "sk-ant-x", "telegram_token": "12:typo" }), 400),
                 (json!({ "ai_model": "" }), 400),
                 (json!({ "ai_key": "sk-ant-x", "backup_every": "0" }), 400),
+                (json!({ "ai_key": "sk-ant-x", "lean": "101" }), 400),
                 (json!({ "ai_key": "sk-ant-x", "meal_times": ["06:00", "12:00", "11:30", "14:00", "18:00", "21:00"] }), 400),
                 (json!({ "telegram_token": "12:a/../b" }), 400),
                 (json!({ "ai_key": "sk-ant-x", "telegram_user": "@han" }), 400),
@@ -1297,7 +1431,7 @@ mod tests {
 
     #[test]
     fn breakdowns_add_up_and_never_outlive_a_change() {
-        let item = |name: &str, kcal| Item { name: name.into(), amount: "1".into(), kcal };
+        let item = |name: &str, kcal| Item { name: name.into(), amount: "1".into(), kcal, source: guess() };
         let mut items = vec![item("Rice", 200.0), item(" ", 50.0), item("Sausage", 200.0)];
         fit_items(&mut items, 500.0);
         assert_eq!(items.iter().map(|i| (i.name.as_str(), i.kcal)).collect::<Vec<_>>(), [("Rice", 250.0), ("Sausage", 250.0)]);
@@ -1321,16 +1455,46 @@ mod tests {
     }
 
     #[test]
-    fn estimates_lean_high_unless_the_number_is_known() {
-        let raised = |low, kcal, high| {
-            let mut found = Estimate { food: "Rice".into(), portion: String::new(), kcal, kcal_low: low, kcal_high: high, protein: 0.0, carbs: 0.0, fat: 0.0, matched: String::new(), assumptions: String::new(), items: vec![] };
-            raise(&mut found);
+    fn estimates_lean_unless_the_number_is_known() {
+        let at = |percent, source: &str, low, kcal, high| {
+            let mut found = Estimate { food: "Rice".into(), portion: String::new(), kcal, kcal_low: low, kcal_high: high, protein: 0.0, carbs: 0.0, fat: 0.0, matched: String::new(), assumptions: String::new(), items: vec![], source: source.into(), learn: vec![] };
+            lean(&mut found, percent);
             found.kcal
         };
-        assert_eq!(raised(950.0, 1100.0, 1300.0), 1213.0);
-        assert_eq!(raised(95.0, 95.0, 95.0), 95.0, "a label is exact");
-        assert_eq!(raised(500.0, 690.0, 700.0), 690.0, "never lowered");
-        assert_eq!((raised(0.0, 0.0, 0.0), raised(900.0, 500.0, 600.0)), (0.0, 500.0), "odd ranges change nothing");
+        assert_eq!([0.0, 50.0, 75.0, 100.0].map(|p| at(p, "guess", 750.0, 900.0, 1200.0)), [750.0, 975.0, 1088.0, 1200.0]);
+        assert_eq!(at(100.0, "user", 750.0, 900.0, 1200.0), 900.0);
+        assert_eq!(at(0.0, "guess", 47.5, 47.5, 47.5), 47.5, "a label is exact");
+        assert_eq!((at(75.0, "guess", 0.0, 0.0, 0.0), at(75.0, "guess", 900.0, 500.0, 600.0)), (0.0, 500.0), "odd ranges change nothing");
+    }
+
+    #[test]
+    fn foods_are_learned_and_guesses_never_replace_real_numbers() {
+        let db = open_db(":memory:").unwrap();
+        let food = |name: &str, kcal, source: &str| Item { name: name.into(), amount: "1 stick".into(), kcal, source: source.into() };
+        let now = || user_foods(&db).unwrap();
+        learn(&db, &[food("Chicken sausage", 180.0, "guess")]).unwrap();
+        learn(&db, &[food("chicken sausage ", 250.0, "guess")]).unwrap();
+        assert_eq!(now(), "Chicken sausage | 1 stick | 180 kcal | guess", "the first guess stays, so a dish is always the same");
+        learn(&db, &[food("Chicken Sausage", 100.0, "user")]).unwrap();
+        learn(&db, &[food("Chicken sausage", 180.0, "guess"), food("Chicken sausage", 90.0, "food"), food("Unknown", 5.0, "food")]).unwrap();
+        assert_eq!(now(), "Chicken sausage | 1 stick | 100 kcal | exact");
+        learn(&db, &[food("Chicken sausage", 110.0, "label"), food(" ", 1.0, "user"), food("Bad", f64::NAN, "user"), food("Bad", -1.0, "guess")]).unwrap();
+        assert_eq!(now(), "Chicken sausage | 1 stick | 110 kcal | exact");
+    }
+
+    #[test]
+    fn foods_start_from_meals_already_logged() {
+        let path = env::temp_dir().join(format!("calorie-foods-test-{}.db", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let db = open_db(path.to_str().unwrap()).unwrap();
+        db.execute_batch("DROP TABLE foods; INSERT INTO meals VALUES (1, '2026-12-23', 'Lunch', 'Laksa', '1 bowl', 500, 0, 0, 0, ''), (2, '2026-12-23', 'Lunch', 'Laksa', '1 bowl', 590, 0, 0, 0, '')").unwrap();
+        drop(db);
+        let db = open_db(path.to_str().unwrap()).unwrap();
+        assert_eq!(user_foods(&db).unwrap(), "Laksa | 1 bowl | 590 kcal | guess");
+        db.execute("DELETE FROM foods", []).unwrap();
+        drop(db);
+        assert_eq!(user_foods(&open_db(path.to_str().unwrap()).unwrap()).unwrap(), "", "deleted foods don't come back");
+        fs::remove_file(&path).unwrap();
     }
 
     #[test]

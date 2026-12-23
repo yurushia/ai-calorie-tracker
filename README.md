@@ -1,6 +1,6 @@
 # Calorie tracker
 
-Photograph a meal, pick breakfast, lunch, dinner or snack, and an AI model estimates the calories. Estimates lean high: three quarters of the way up the likely range. You can correct the numbers before saving. It's one small Rust program with a SQLite file, in one container.
+Photograph a meal, pick breakfast, lunch, dinner or snack, and an AI model estimates the calories. It remembers the foods you eat, so the same food gets the same calories, and you can correct them under **Settings**. A slider there sets whether estimates count low or high in their likely range. You can correct the numbers before saving. It's one small Rust program with a SQLite file, in one container.
 
 **Goal and weight** works out a daily calorie goal from your details and latest weight (Mifflin-St Jeor formula), shows your weight trend, and downloads your meals and weight as spreadsheets. The scanner also reads photos of nutrition labels.
 

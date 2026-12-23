@@ -186,7 +186,7 @@ impl Bot {
             return Ok(()); // Telegram sent it twice; a second egg would be wrong
         }
         self.typing();
-        let Some(new) = ask_ai_to_edit(&self.app, &meal, &items, words)? else {
+        let Some(mut new) = ask_ai_to_edit(&self.app, &meal, &items, words)? else {
             return Err("I didn't find a change to the food, amount or numbers in that, so nothing changed. For the meal type, use the buttons.".into());
         };
         (meal.food, meal.portion, meal.kcal) = (new.food, new.portion, new.kcal);
@@ -196,6 +196,9 @@ impl Bot {
             let both = db.transaction().map_err(text_of)?;
             update_meal(&both, meal.id, &meal).map_err(text_of)?;
             save_items(&both, meal.id, &new.items).map_err(text_of)?;
+            // The meal's numbers have leaned already, so only what the user said is worth remembering.
+            new.learn.retain(|f| f.source != "guess");
+            learn(&both, &new.learn).map_err(text_of)?;
             link(&both, &key(message), meal.id)?;
             both.commit().map_err(text_of)?;
         }
@@ -209,7 +212,7 @@ impl Bot {
     fn log_photo(&self, message: &Value, sizes: &[Value]) -> Result<(), String> {
         // Telegram sends an album as one message per photo. They share this ID.
         let album = message["media_group_id"].as_str().map(|id| format!("album-{id}"));
-        let saved = {
+        let foods = {
             let db = self.app.db.blocking_lock();
             if linked_meal(&db, &key(message))?.is_some() {
                 return Ok(()); // Telegram repeats a message if the app stopped before confirming it
@@ -217,7 +220,7 @@ impl Bot {
             if let Some(album) = &album && linked_meal(&db, album)?.is_some() {
                 return Ok(()); // already logged from an earlier photo
             }
-            saved_meals(&db).map_err(text_of)?
+            user_foods(&db).map_err(text_of)?
         };
         self.typing();
         // Telegram offers each photo in several sizes, smallest first.
@@ -226,7 +229,7 @@ impl Bot {
             sizes.iter().rfind(fits).or(sizes.first()).unwrap_or(&Value::Null)
         };
         let scan = Scan { photo: self.download(size(1280))?, note: message["caption"].as_str().unwrap_or_default().into() };
-        let found = ask_ai(&self.app, &saved, &scan)?;
+        let found = ask_ai(&self.app, &foods, &scan)?;
         let photo = self.download(size(400)).unwrap_or_default();
 
         let meal = {
@@ -255,6 +258,7 @@ impl Bot {
             let both = db.transaction().map_err(text_of)?;
             meal.id = insert_meal(&both, &meal).map_err(text_of)?;
             save_items(&both, meal.id, &found.items).map_err(text_of)?;
+            learn(&both, &found.learn).map_err(text_of)?;
             link(&both, &key(message), meal.id)?;
             if let Some(album) = &album {
                 link(&both, album, meal.id)?;
@@ -355,7 +359,7 @@ mod tests {
                 match words {
                     "I also had an egg" => {
                         (meal["kcal"], meal["portion"]) = (json!(meal["kcal"].as_f64().unwrap() + 90.0), "1 bowl and an egg".into());
-                        meal["items"].as_array_mut().unwrap().push(json!({ "name": "Egg", "amount": "1", "kcal": 90 }));
+                        meal["items"].as_array_mut().unwrap().push(json!({ "name": "Egg", "amount": "1", "kcal": 90, "source": "user" }));
                     }
                     "it's 99999" => meal["kcal"] = json!(99999),
                     _ => meal["food"] = "".into(),
@@ -365,7 +369,7 @@ mod tests {
             }
             assert_eq!(content[1]["text"], "Note from the user: ate half");
             assert_eq!(content[0]["source"]["data"], BASE64_STANDARD.encode(b"\xff\xd8\xffbig"), "the AI gets the large size");
-            let found = r#"{"food":"Laksa","portion":"1 bowl","kcal":590,"kcal_low":450,"kcal_high":600,"protein":17,"carbs":58,"fat":32,"matched":"","assumptions":"Prawns","items":[{"name":"Noodles in gravy","amount":"1 bowl","kcal":540},{"name":"Prawns","amount":"3","kcal":50}]}"#;
+            let found = r#"{"food":"Laksa","portion":"1 bowl","kcal":590,"kcal_low":450,"kcal_high":637,"protein":17,"carbs":58,"fat":32,"matched":"","assumptions":"Prawns","items":[{"name":"Noodles in gravy","amount":"1 bowl","kcal":540},{"name":"Prawns","amount":"3","kcal":50}]}"#;
             Json(json!({ "content": [{ "type": "text", "text": found }] }))
         }
         let sent = Sent::default();
@@ -402,7 +406,7 @@ mod tests {
             let meal = &meals()[0];
             assert_eq!((meal.day.as_str(), meal.category.as_str(), meal.kcal), ("2026-12-23", "Snack", 590.0));
             assert_eq!(meal.photo, format!("{JPEG}{}", BASE64_STANDARD.encode(b"\xff\xd8\xffsmall")));
-            assert!(last().1["text"].as_str().unwrap().contains("Likely 450 to 600 kcal"));
+            assert!(last().1["text"].as_str().unwrap().contains("Likely 450 to 637 kcal"));
 
             let shown = json!({ "message_id": 100 + sent.lock().unwrap().len(), "date": 5, "chat": { "id": 7 } });
             let tap = |from: i64, data: &str| bot.handle(&json!({ "callback_query": { "id": "1", "from": { "id": from }, "message": shown, "data": data } }));
@@ -432,6 +436,10 @@ mod tests {
             app.db.blocking_lock().execute("DELETE FROM breakdowns", []).unwrap();
             tap(7, "Breakdown");
             assert!(last().1["text"].as_str().unwrap().contains("no breakdown for this meal"));
+            assert_eq!(
+                user_foods(&app.db.blocking_lock()).unwrap(),
+                "Egg | 1 | 90 kcal | exact\nPrawns | 3 | 50 kcal | guess\nNoodles in gravy | 1 bowl | 540 kcal | guess\nLaksa | 1 bowl | 590 kcal | guess"
+            );
             reply(10, "never mind");
             assert!(last().1["text"].as_str().unwrap().contains("nothing changed"));
             reply(11, "it's 99999");

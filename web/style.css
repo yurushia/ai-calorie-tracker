@@ -37,7 +37,7 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
 
 form { display: grid; gap: 16px; }
 label { display: grid; gap: 6px; font-size: .875rem; color: var(--quiet); }
-input:not([type=radio], [type=file], [type=checkbox]), select { width: 100%; min-width: 0; min-height: 48px; padding: 0 14px; font-size: 1rem; color: var(--ink); background: var(--page); border: 1px solid var(--line); border-radius: 12px; }
+input:not([type=radio], [type=file], [type=checkbox], [type=range]), select { width: 100%; min-width: 0; min-height: 48px; padding: 0 14px; font-size: 1rem; color: var(--ink); background: var(--page); border: 1px solid var(--line); border-radius: 12px; }
 
 .login { width: min(100% - 40px, 340px); margin: 0 auto; padding-top: 22dvh; }
 .login h1 { font-size: 1.75rem; }
@@ -116,6 +116,14 @@ dialog section + section { border-top: 1px solid var(--line); }
 .check { display: flex; gap: 10px; align-items: center; min-height: 44px; }
 .check input { width: 20px; height: 20px; accent-color: var(--accent); }
 .wide-row { grid-column: 1 / -1; }
+input[type=range] { width: 100%; height: 36px; margin: 0; accent-color: var(--accent); }
+.ends { display: flex; justify-content: space-between; margin-top: -10px; font-size: .8125rem; color: var(--quiet); }
+.soft { min-height: 48px; padding: 0 18px; background: var(--tint); color: var(--accent); font-weight: 600; }
+.food { grid-template-columns: 1fr 6.5rem auto; gap: 8px 12px; align-items: end; }
+.food p { grid-column: 1 / 3; display: grid; overflow-wrap: anywhere; }
+.food .danger { justify-self: end; font-size: .875rem; }
+#foods .quiet { font-size: .875rem; }
+#food-list { display: grid; gap: 24px; }
 #chart svg { display: block; width: 100%; height: auto; color: var(--accent); }
 #chart circle { fill: var(--accent); stroke: none; }
 #weights { list-style: none; padding: 0; }
@@ -170,7 +178,7 @@ thead th { color: var(--quiet); font-weight: 400; }
   .row b { padding-right: 16px; }
 
   dialog { margin: auto; border-radius: 24px; padding: 20px 28px 28px; }
-  #usage { max-width: 560px; }
+  #usage, #foods { max-width: 560px; }
   #sheet, #me, #settings { max-width: 920px; }
   #meal { grid-template-columns: 1fr 1fr; grid-template-rows: repeat(5, auto) 1fr; column-gap: 28px; align-items: start; }
   #meal > * { grid-column: 2; }
