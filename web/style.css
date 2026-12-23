@@ -34,6 +34,7 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
 .plain { width: 100%; color: var(--accent); font-weight: 600; }
 .plain:disabled { opacity: .55; cursor: default; }
 .danger { color: var(--bad); }
+.tinted { background: var(--tint); }
 
 form { display: grid; gap: 16px; }
 label { display: grid; gap: 6px; font-size: .875rem; color: var(--quiet); }

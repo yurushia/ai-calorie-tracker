@@ -196,7 +196,7 @@ function open(meal, category) {
   $("scan-area").hidden = !!meal;
   setScanned(false);
   $("details").hidden = !meal;
-  $("delete").hidden = !meal;
+  $("again").hidden = $("delete").hidden = !meal;
   setPhoto(meal?.photo ?? "", "");
   if (meal?.items.length) setStatus(["Breakdown", ...parts(meal.items)].join("\n"));
   fill(meal ?? { day, category: category ?? mealAt(new Date().toTimeString().slice(0, 5)) });
@@ -293,6 +293,14 @@ form.onsubmit = async e => {
   for (const key of ["day", "category", "food", "portion"]) meal[key] = field[key].value.trim();
   for (const key of ["kcal", "protein", "carbs", "fat"]) meal[key] = Number(field[key].value);
   await change(() => api(editing ? `/api/meals/${editing.id}` : "/api/meals", editing ? "PUT" : "POST", meal), meal.day);
+};
+
+// It copies the saved meal, so unsaved edits hide it rather than being dropped.
+form.addEventListener("input", () => { $("again").hidden = true; });
+$("again").onclick = () => {
+  const meal = editing;
+  checkDate();
+  change(() => api("/api/meals", "POST", { ...meal, day: today, category: mealAt(new Date().toTimeString().slice(0, 5)) }), today);
 };
 
 $("delete").onclick = () => {
