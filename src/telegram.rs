@@ -209,7 +209,7 @@ impl Bot {
     fn log_photo(&self, message: &Value, sizes: &[Value]) -> Result<(), String> {
         // Telegram sends an album as one message per photo. They share this ID.
         let album = message["media_group_id"].as_str().map(|id| format!("album-{id}"));
-        let saved = {
+        {
             let db = self.app.db.blocking_lock();
             if linked_meal(&db, &key(message))?.is_some() {
                 return Ok(()); // Telegram repeats a message if the app stopped before confirming it
@@ -217,8 +217,7 @@ impl Bot {
             if let Some(album) = &album && linked_meal(&db, album)?.is_some() {
                 return Ok(()); // already logged from an earlier photo
             }
-            saved_meals(&db).map_err(text_of)?
-        };
+        }
         self.typing();
         // Telegram offers each photo in several sizes, smallest first.
         let size = |limit: i64| {
@@ -226,7 +225,7 @@ impl Bot {
             sizes.iter().rfind(fits).or(sizes.first()).unwrap_or(&Value::Null)
         };
         let scan = Scan { photo: self.download(size(1280))?, note: message["caption"].as_str().unwrap_or_default().into() };
-        let found = ask_ai(&self.app, &saved, &scan)?;
+        let found = ask_ai(&self.app, &scan)?;
         // The meal is paid for by now, so a failed download falls back to the large photo.
         let small = size(400);
         let photo = self.download(small).or_else(|_| self.download(small)).unwrap_or(scan.photo);
@@ -253,10 +252,10 @@ impl Bot {
                 carbs: found.carbs,
                 fat: found.fat,
                 photo,
+                items: found.items,
             };
             let both = db.transaction().map_err(text_of)?;
             meal.id = insert_meal(&both, &meal).map_err(text_of)?;
-            save_items(&both, meal.id, &found.items).map_err(text_of)?;
             link(&both, &key(message), meal.id)?;
             if let Some(album) = &album {
                 link(&both, album, meal.id)?;

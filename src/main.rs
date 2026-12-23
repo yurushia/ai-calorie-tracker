@@ -24,8 +24,8 @@ const DISHES: &str = include_str!("../dishes.txt");
 const PROMPT: &str = "You estimate calories for meals eaten in Singapore, from one photo. \
 Name the dish as a local would. Judge the portion from the plate, bowl and cutlery. Count everything visible, \
 including drinks, sauces and sides, and allow for cooking oil and coconut milk you cannot see. \
-If a dish in the reference lists matches, start from its calories, adjust for the visible portion and toppings, \
-and put its name in `matched`; otherwise leave `matched` empty. Prefer the user's own saved meals. \
+If a dish in the reference list matches, start from its calories, adjust for the visible portion and toppings, \
+and put its name in `matched`; otherwise leave `matched` empty. \
 If the photo shows a nutrition label, copy its numbers instead of estimating: use the per-serving column, \
 multiply by the servings eaten if the note says so, otherwise assume one serving, and say which in `portion`. \
 The user's note overrides what you see, for example `ate half`. State what you had to assume in `assumptions`, \
@@ -34,7 +34,7 @@ In `items`, list the base dish and its extras, each once with its amount and cal
 Keep an ordinary dish whole: lontong, laksa or chicken rice is one item, never its gravy, rice cake or oil. \
 Anything added to the usual dish is its own item: tom yum noodles with fried egg and shrimp are `Tom yum noodles`, `Fried egg` and `Shrimp`. \
 A box or plate of separate foods has no base dish: list the rice and each kind of stick, meat, side or drink. \
-Include every food the note names. If the reference lists have an item, use its calories. At most 20 items, and they must add up to kcal. \
+Include every food the note names. If the reference list has an item, use its calories. At most 20 items, and they must add up to kcal. \
 kcal is your best estimate, and kcal_low and kcal_high are a realistic range around it. \
 If the calories come from a label or the user's note, set all three to the same number. Macros are grams. \
 If there is no food in the photo, return an empty `food` and zeros.";
@@ -109,6 +109,9 @@ struct Meal {
     fat: f64,
     /// Small JPEG as a data URL, or empty.
     photo: String,
+    /// Its breakdown. Only new meals and the day's list carry it.
+    #[serde(default)]
+    items: Vec<Item>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -364,7 +367,7 @@ fn csv_file(name: &str, header: &str, rows: Vec<String>) -> impl IntoResponse + 
 async fn export_meals(State(app): Shared) -> Result<impl IntoResponse, Error> {
     let db = app.db.lock().await;
     let rows = db
-        .prepare("SELECT day, category, food, portion, kcal, protein, carbs, fat FROM meals ORDER BY day, id")?
+        .prepare("SELECT day, category, food, portion, round(kcal, 1), round(protein, 1), round(carbs, 1), round(fat, 1) FROM meals ORDER BY day, id")?
         .query_map([], |r| {
             let text = |i| r.get::<_, String>(i).map(|t| csv_cell(&t));
             let number = |i| r.get::<_, f64>(i);
@@ -491,11 +494,14 @@ fn restore(db: Connection, from: &str) -> Result<PathBuf, AnyError> {
         return Err("that backup is damaged".into());
     }
     backup.query_row("SELECT count(*) FROM meals", [], |_| Ok(()))?;
+    drop(backup);
+    // Read first: undoing a restore restores the very file that the next copy replaces.
+    let bytes = fs::read(from)?;
     let (path, before) = (db.path().unwrap_or_default().to_owned(), backup_folder(&db).join("before-restore.db"));
     copy_db(&db, &before)?;
     drop(db);
     // Writing into the existing file keeps its owner, which matters in Docker.
-    fs::write(path, fs::read(from)?)?;
+    fs::write(path, bytes)?;
     Ok(before)
 }
 
@@ -684,9 +690,12 @@ async fn list(State(app): Shared, Query(range): Query<Range>) -> Result<Json<Val
     let mut query = db.prepare(
         "SELECT id, day, category, food, portion, kcal, protein, carbs, fat, photo FROM meals WHERE day = ? ORDER BY id",
     )?;
-    let meals = query
+    let mut meals = query
         .query_map([&range.day], read_meal)?
         .collect::<Result<Vec<_>, _>>()?;
+    for meal in &mut meals {
+        meal.items = read_items(&db, meal.id)?;
+    }
     let mut query = db.prepare("SELECT day, sum(kcal) FROM meals WHERE day BETWEEN ? AND ? GROUP BY day")?;
     let days = query
         .query_map([&range.from, &range.to], |r| Ok((r.get::<_, String>(0)?, json!(r.get::<_, f64>(1)?))))?
@@ -707,6 +716,7 @@ fn read_meal(r: &Row) -> rusqlite::Result<Meal> {
         carbs: r.get("carbs")?,
         fat: r.get("fat")?,
         photo: r.get("photo")?,
+        items: vec![],
     })
 }
 
@@ -715,7 +725,9 @@ fn insert_meal(db: &Connection, m: &Meal) -> rusqlite::Result<i64> {
         "INSERT INTO meals (day, category, food, portion, kcal, protein, carbs, fat, photo) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         params![m.day, m.category, m.food, m.portion, m.kcal, m.protein, m.carbs, m.fat, m.photo],
     )?;
-    Ok(db.last_insert_rowid())
+    let id = db.last_insert_rowid();
+    save_items(db, id, &m.items)?;
+    Ok(id)
 }
 
 fn save_items(db: &Connection, meal: i64, items: &[Item]) -> rusqlite::Result<()> {
@@ -765,19 +777,12 @@ fn update_meal(db: &Connection, id: i64, m: &Meal) -> rusqlite::Result<usize> {
     )
 }
 
-/// The user's latest different meals, as reference for the AI.
-fn saved_meals(db: &Connection) -> rusqlite::Result<String> {
-    let lines = db
-        .prepare("SELECT food, portion, kcal, max(id) FROM meals GROUP BY food ORDER BY max(id) DESC LIMIT 50")?
-        .query_map([], |r| {
-            Ok(format!("{} | {} | {:.0} kcal", r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(lines.join("\n"))
-}
-
-async fn add(State(app): Shared, Json(m): Json<Meal>) -> Result<StatusCode, Error> {
-    insert_meal(&*app.db.lock().await, &m)?;
+async fn add(State(app): Shared, Json(mut m): Json<Meal>) -> Result<StatusCode, Error> {
+    fit_items(&mut m.items, m.kcal);
+    let mut db = app.db.lock().await;
+    let both = db.transaction()?;
+    insert_meal(&both, &m)?;
+    both.commit()?;
     Ok(StatusCode::CREATED)
 }
 
@@ -864,8 +869,8 @@ async fn save_price(State(app): Shared, Json(price): Json<Price>) -> Result<Stat
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn ask_ai(app: &App, saved: &str, scan: &Scan) -> Result<Estimate, String> {
-    let system = format!("{PROMPT}\n\nReference dishes:\n{}\nThe user's saved meals:\n{saved}", app.dishes);
+fn ask_ai(app: &App, scan: &Scan) -> Result<Estimate, String> {
+    let system = format!("{PROMPT}\n\nReference dishes:\n{}", app.dishes);
     let content = json!([
         { "type": "image", "source": {
             "type": "base64", "media_type": "image/jpeg", "data": scan.photo.trim_start_matches(JPEG)
@@ -873,13 +878,8 @@ fn ask_ai(app: &App, saved: &str, scan: &Scan) -> Result<Estimate, String> {
         { "type": "text", "text": format!("Note from the user: {}", if scan.note.is_empty() { "none" } else { &scan.note }) }
     ]);
     let mut found = estimate(app, system, content)?.ok_or("No food found in that photo. Try another, or enter the meal yourself.")?;
-    // Saved meals have leaned already, or are the user's own numbers. Leaning again would change a dish each time it's eaten.
-    let matched = found.matched.trim().to_lowercase();
-    let known = |line: &str| line.split(" | ").next().is_some_and(|food| !food.is_empty() && matched.starts_with(&food.to_lowercase()));
-    if !saved.lines().any(known) {
-        let percent = setting_or(&app.db.blocking_lock(), "LEAN", "75").map_err(|e| Error::from(e).1)?;
-        lean(&mut found, percent.parse().unwrap_or(75.0));
-    }
+    let percent = setting_or(&app.db.blocking_lock(), "LEAN", "75").map_err(|e| Error::from(e).1)?;
+    lean(&mut found, percent.parse().unwrap_or(75.0));
     Ok(found)
 }
 
@@ -985,8 +985,7 @@ async fn scan(State(app): Shared, Json(scan): Json<Scan>) -> Result<Json<Estimat
     if !scan.photo.starts_with(JPEG) {
         return Err(Error(StatusCode::BAD_REQUEST, "That isn't a photo the scanner can read.".into()));
     }
-    let saved = saved_meals(&*app.db.lock().await)?;
-    let estimate = tokio::task::spawn_blocking(move || ask_ai(&app, &saved, &scan))
+    let estimate = tokio::task::spawn_blocking(move || ask_ai(&app, &scan))
         .await
         .map_err(|e| Error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| Error(StatusCode::BAD_GATEWAY, e))?;
@@ -1120,7 +1119,7 @@ mod tests {
             assert_eq!(body["model"], "test-model");
             assert_eq!(body["output_config"]["format"]["type"], "json_schema");
             let system = body["system"].as_str().unwrap();
-            assert!(system.contains("Kaya toast") && system.contains("My usual laksa"));
+            assert!(system.contains("Kaya toast") && !system.contains("My usual laksa"), "past meals would pull new estimates along");
             let content = &body["messages"][0]["content"];
             assert_eq!(content[0]["source"], json!({ "type": "base64", "media_type": "image/jpeg", "data": "abcd" }));
             assert_eq!(content[1]["text"], "Note from the user: ate half");
@@ -1137,13 +1136,14 @@ mod tests {
         tokio::spawn(async { axum::serve(listener, Router::new().route("/", post(ai))).await });
         tokio::task::spawn_blocking(move || {
             let scan = Scan { photo: format!("{JPEG}abcd"), note: "ate half".into() };
-            let found = ask_ai(&app, "My usual laksa", &scan).unwrap();
+            app.db.blocking_lock().execute("INSERT INTO meals VALUES (1, '2026-12-24', 'Lunch', 'My usual laksa', '', 350, 0, 0, 0, '')", []).unwrap();
+            let found = ask_ai(&app, &scan).unwrap();
             assert_eq!((found.food.as_str(), found.kcal, found.protein), ("Laksa", 350.0, 10.5), "three quarters of the way up the range");
             assert_eq!(found.items.iter().map(|i| i.kcal.round()).collect::<Vec<_>>(), [233.0, 117.0]);
-            let again = ask_ai(&app, "My usual laksa | 1 bowl | 590 kcal\nLaksa | 1 bowl | 350 kcal", &scan).unwrap();
-            assert_eq!(again.kcal, 300.0, "a meal matched to a saved one isn't raised again");
+            save_setting(&app.db.blocking_lock(), "LEAN", "0").unwrap();
+            assert_eq!(ask_ai(&app, &scan).unwrap().kcal, 200.0, "the slider also works for a matched dish");
             app.settings.write().unwrap().ai_key = "wrong".into();
-            assert!(ask_ai(&app, "", &scan).err().unwrap().contains("rejected the API key"));
+            assert!(ask_ai(&app, &scan).err().unwrap().contains("rejected the API key"));
             let used = read_usage(&app.db.blocking_lock(), "test-model").unwrap();
             assert_eq!(used["today"], json!({ "scans": 2, "input": 42_000, "output": 1000, "cost": 0.0, "unpriced": 2 }), "a refused scan isn't billed");
         })
@@ -1213,6 +1213,9 @@ mod tests {
         let before = restore(open_db(&path).unwrap(), &file).unwrap();
         assert_eq!(foods(&path), ("Laksa".into(), "a-model,7".into()));
         assert_eq!(foods(before.to_str().unwrap()).0, "Laksa,Eaten after the backup");
+        restore(open_db(&path).unwrap(), before.to_str().unwrap()).unwrap();
+        assert_eq!(foods(&path).0, "Laksa,Eaten after the backup", "a restore can be undone");
+        assert_eq!(foods(before.to_str().unwrap()).0, "Laksa");
         fs::remove_dir_all(&folder).unwrap();
     }
 

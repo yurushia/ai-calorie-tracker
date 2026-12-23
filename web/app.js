@@ -9,7 +9,7 @@ const mealAt = time => ["Breakfast", "Lunch", "Dinner"].find((_, i) => {
   const [from, to] = mealTimes.slice(i * 2);
   return from < to ? from <= time && time < to : from <= time || time < to;
 }) ?? "Snack";
-let today = iso(new Date()), day = today, shown = day, resume = null, editing = null, photo = "", large = "", opened = 0;
+let today = iso(new Date()), day = today, shown = day, resume = null, editing = null, photo = "", large = "", opened = 0, scanned = null;
 
 function el(tag, props = {}, ...children) {
   const node = Object.assign(document.createElement(tag), props);
@@ -167,12 +167,17 @@ function setPhoto(small, full) {
   $("scan").disabled = !full;
 }
 
+const parts = items => items.map(i => `• ${i.name}${i.amount && ", " + i.amount}: ${show(i.kcal)} kcal`);
+// A breakdown only fits the food, portion and calories it was made for.
+const described = () => ["food", "portion", "kcal"].map(key => field[key].value).join("\n");
+
 function setStatus(text, busy = false) {
   $("status").textContent = text;
   $("status").classList.toggle("busy", busy);
 }
 
 function setScanned(done) {
+  if (!done) scanned = null;
   $("details").hidden = !done;
   $("manual").hidden = done;
   $("scan").textContent = done ? "Estimate again" : "Estimate calories";
@@ -193,6 +198,7 @@ function open(meal, category) {
   $("details").hidden = !meal;
   $("delete").hidden = !meal;
   setPhoto(meal?.photo ?? "", "");
+  if (meal?.items.length) setStatus(["Breakdown", ...parts(meal.items)].join("\n"));
   fill(meal ?? { day, category: category ?? mealAt(new Date().toTimeString().slice(0, 5)) });
   $("sheet").showModal();
 }
@@ -248,11 +254,12 @@ $("scan").onclick = async () => {
     if (sheet !== opened) return;
     fill(found);
     setScanned(true);
+    scanned = { items: found.items, for: described() };
     setStatus([
       `Likely ${show(found.kcal_low)} to ${show(found.kcal_high)} kcal.`,
       found.matched && `Based on ${found.matched}.`,
       found.assumptions,
-      ...found.items.map(i => `• ${i.name}${i.amount && ", " + i.amount}: ${show(i.kcal)} kcal`),
+      ...parts(found.items),
     ].filter(Boolean).join("\n"));
     $("status").scrollIntoView({ block: "start" });
   } catch (err) {
@@ -282,7 +289,7 @@ $("manual").onclick = () => {
 form.onsubmit = async e => {
   e.preventDefault();
   if ($("details").hidden) return;
-  const meal = { photo };
+  const meal = { photo, items: scanned?.for === described() ? scanned.items : [] };
   for (const key of ["day", "category", "food", "portion"]) meal[key] = field[key].value.trim();
   for (const key of ["kcal", "protein", "carbs", "fat"]) meal[key] = Number(field[key].value);
   await change(() => api(editing ? `/api/meals/${editing.id}` : "/api/meals", editing ? "PUT" : "POST", meal), meal.day);
