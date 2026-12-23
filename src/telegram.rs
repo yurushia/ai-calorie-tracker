@@ -5,7 +5,7 @@ use base64::{Engine, prelude::BASE64_STANDARD};
 use super::*;
 
 const HELP: &str = "Send a photo of your meal or its nutrition label (as a photo, not a file). \
-A caption such as \"ate half\" helps the estimate.\n\nTo correct a meal, tap Edit under it.";
+A caption such as \"ate half\" helps the estimate.\n\nUnder each meal, tap Breakdown for the calories of each part, or Edit to correct it.";
 const EDIT_HELP: &str = "What should I change? Just type it, for example:\n\nI only ate half\nI also had a fried egg\nIt was duck, not chicken\nIt's 650 calories";
 
 pub struct Bot {
@@ -47,7 +47,16 @@ fn summary(db: &Connection, m: &Meal) -> Result<String, String> {
     ))
 }
 
-fn keyboard(category: &str) -> Value {
+fn breakdown(items: &[Item]) -> String {
+    let lines = items.iter().map(|i| {
+        let amount = if i.amount.is_empty() { String::new() } else { format!(", {}", i.amount) };
+        format!("\n• {}{amount}: {:.0} kcal", i.name, i.kcal)
+    });
+    format!("\n\nBreakdown{}", lines.collect::<String>())
+}
+
+/// `parts` is the button that shows or hides the breakdown.
+fn keyboard(category: &str, parts: &str) -> Value {
     let button = |data: &str| {
         let text = if data == category { format!("✓ {data}") } else { data.into() };
         json!({ "text": text, "callback_data": data })
@@ -55,6 +64,7 @@ fn keyboard(category: &str) -> Value {
     json!({ "inline_keyboard": [
         [button("Breakfast"), button("Lunch")],
         [button("Dinner"), button("Snack")],
+        [button(parts)],
         [button("Edit"), button("Delete")]
     ]})
 }
@@ -163,9 +173,11 @@ impl Bot {
         if let Some(sizes) = message["photo"].as_array() {
             return self.log_photo(message, sizes);
         }
-        let (meal, repeated) = {
+        let (meal, items, repeated) = {
             let db = self.app.db.blocking_lock();
-            (linked_meal(&db, &key(&message["reply_to_message"]))?, linked_meal(&db, &key(message))?.is_some())
+            let meal = linked_meal(&db, &key(&message["reply_to_message"]))?;
+            let items = meal.as_ref().map(|m| read_items(&db, m.id)).transpose().map_err(text_of)?.unwrap_or_default();
+            (meal, items, linked_meal(&db, &key(message))?.is_some())
         };
         let (Some(mut meal), Some(words)) = (meal, message["text"].as_str()) else {
             return self.say(HELP).map(|_| ());
@@ -174,7 +186,7 @@ impl Bot {
             return Ok(()); // Telegram sent it twice; a second egg would be wrong
         }
         self.typing();
-        let Some(new) = ask_ai_to_edit(&self.app, &meal, words)? else {
+        let Some(new) = ask_ai_to_edit(&self.app, &meal, &items, words)? else {
             return Err("I didn't find a change to the food, amount or numbers in that, so nothing changed. For the meal type, use the buttons.".into());
         };
         (meal.food, meal.portion, meal.kcal) = (new.food, new.portion, new.kcal);
@@ -183,6 +195,7 @@ impl Bot {
             let mut db = self.app.db.blocking_lock();
             let both = db.transaction().map_err(text_of)?;
             update_meal(&both, meal.id, &meal).map_err(text_of)?;
+            save_items(&both, meal.id, &new.items).map_err(text_of)?;
             link(&both, &key(message), meal.id)?;
             both.commit().map_err(text_of)?;
         }
@@ -241,6 +254,7 @@ impl Bot {
             };
             let both = db.transaction().map_err(text_of)?;
             meal.id = insert_meal(&both, &meal).map_err(text_of)?;
+            save_items(&both, meal.id, &found.items).map_err(text_of)?;
             link(&both, &key(message), meal.id)?;
             if let Some(album) = &album {
                 link(&both, album, meal.id)?;
@@ -254,7 +268,7 @@ impl Bot {
 
     fn show(&self, meal: &Meal, extra: &str) -> Result<(), String> {
         let text = summary(&self.app.db.blocking_lock(), meal)? + extra;
-        let sent = self.call("sendMessage", json!({ "chat_id": self.owner, "text": text, "reply_markup": keyboard(&meal.category) }))?;
+        let sent = self.call("sendMessage", json!({ "chat_id": self.owner, "text": text, "reply_markup": keyboard(&meal.category, "Breakdown") }))?;
         link(&self.app.db.blocking_lock(), &key(&sent), meal.id)
     }
 
@@ -269,7 +283,10 @@ impl Bot {
             if let Some(text) = text {
                 body["text"] = text.into();
             }
-            self.call(method, body).map(|_| ())
+            match self.call(method, body) {
+                Err(e) if !e.contains("message is not modified") => Err(e), // a double tap changes nothing
+                _ => Ok(()),
+            }
         };
         match choice {
             "Edit" => {
@@ -279,10 +296,24 @@ impl Bot {
             "Delete" => change("editMessageReplyMarkup", None, json!({ "inline_keyboard": [[
                 { "text": "Yes, delete it", "callback_data": "Yes" }, { "text": "Keep it", "callback_data": "Keep" }
             ]]})),
-            "Keep" => change("editMessageReplyMarkup", None, keyboard(&meal.category)),
+            "Keep" => change("editMessageReplyMarkup", None, keyboard(&meal.category, "Breakdown")),
             "Yes" => {
                 self.app.db.blocking_lock().execute("DELETE FROM meals WHERE id = ?", [meal.id]).map_err(text_of)?;
                 change("editMessageText", Some(format!("Deleted: {}, {:.0} kcal", meal.food, meal.kcal)), json!({ "inline_keyboard": [] }))
+            }
+            "Breakdown" | "Hide breakdown" => {
+                let (items, text) = {
+                    let db = self.app.db.blocking_lock();
+                    (read_items(&db, meal.id).map_err(text_of)?, summary(&db, &meal)?)
+                };
+                if choice == "Hide breakdown" {
+                    return change("editMessageText", Some(text), keyboard(&meal.category, "Breakdown"));
+                }
+                if items.is_empty() {
+                    return Err("There's no breakdown for this meal. Meals logged before this feature, or changed on the web page, don't have one. \
+                        To get one, tap Edit and type what's in it.".into());
+                }
+                change("editMessageText", Some(text + &breakdown(&items)), keyboard(&meal.category, "Hide breakdown"))
             }
             same if same == meal.category => Ok(()),
             category => {
@@ -292,7 +323,7 @@ impl Bot {
                     update_meal(&db, meal.id, &meal).map_err(text_of)?;
                     summary(&db, &meal)?
                 };
-                change("editMessageText", Some(text), keyboard(category))
+                change("editMessageText", Some(text), keyboard(category, "Breakdown"))
             }
         }
     }
@@ -322,7 +353,10 @@ mod tests {
                 let (saved, words) = edit.split_once("\nThe user says: ").unwrap();
                 let mut meal: Value = serde_json::from_str(saved.trim_start_matches("Saved meal: ")).unwrap();
                 match words {
-                    "I also had an egg" => (meal["kcal"], meal["portion"]) = (json!(meal["kcal"].as_f64().unwrap() + 90.0), "1 bowl and an egg".into()),
+                    "I also had an egg" => {
+                        (meal["kcal"], meal["portion"]) = (json!(meal["kcal"].as_f64().unwrap() + 90.0), "1 bowl and an egg".into());
+                        meal["items"].as_array_mut().unwrap().push(json!({ "name": "Egg", "amount": "1", "kcal": 90 }));
+                    }
                     "it's 99999" => meal["kcal"] = json!(99999),
                     _ => meal["food"] = "".into(),
                 }
@@ -331,7 +365,7 @@ mod tests {
             }
             assert_eq!(content[1]["text"], "Note from the user: ate half");
             assert_eq!(content[0]["source"]["data"], BASE64_STANDARD.encode(b"\xff\xd8\xffbig"), "the AI gets the large size");
-            let found = r#"{"food":"Laksa","portion":"1 bowl","kcal":590,"kcal_low":450,"kcal_high":740,"protein":17,"carbs":58,"fat":32,"matched":"","assumptions":"Prawns"}"#;
+            let found = r#"{"food":"Laksa","portion":"1 bowl","kcal":590,"kcal_low":450,"kcal_high":600,"protein":17,"carbs":58,"fat":32,"matched":"","assumptions":"Prawns","items":[{"name":"Noodles in gravy","amount":"1 bowl","kcal":540},{"name":"Prawns","amount":"3","kcal":50}]}"#;
             Json(json!({ "content": [{ "type": "text", "text": found }] }))
         }
         let sent = Sent::default();
@@ -368,14 +402,20 @@ mod tests {
             let meal = &meals()[0];
             assert_eq!((meal.day.as_str(), meal.category.as_str(), meal.kcal), ("2026-12-23", "Snack", 590.0));
             assert_eq!(meal.photo, format!("{JPEG}{}", BASE64_STANDARD.encode(b"\xff\xd8\xffsmall")));
-            assert!(last().1["text"].as_str().unwrap().contains("Likely 450 to 740 kcal"));
+            assert!(last().1["text"].as_str().unwrap().contains("Likely 450 to 600 kcal"));
 
             let shown = json!({ "message_id": 100 + sent.lock().unwrap().len(), "date": 5, "chat": { "id": 7 } });
             let tap = |from: i64, data: &str| bot.handle(&json!({ "callback_query": { "id": "1", "from": { "id": from }, "message": shown, "data": data } }));
             tap(8, "Yes");
             tap(7, "Dinner");
             assert_eq!(meals()[0].category, "Dinner");
-            assert_eq!(last().1["reply_markup"], keyboard("Dinner"));
+            assert_eq!(last().1["reply_markup"], keyboard("Dinner", "Breakdown"));
+            tap(7, "Breakdown");
+            let text = last().1["text"].as_str().unwrap().to_owned();
+            assert!(text.ends_with("Breakdown\n• Noodles in gravy, 1 bowl: 540 kcal\n• Prawns, 3: 50 kcal"), "{text}");
+            assert_eq!(last().1["reply_markup"], keyboard("Dinner", "Hide breakdown"));
+            tap(7, "Hide breakdown");
+            assert!(!last().1["text"].as_str().unwrap().contains("Prawns"));
 
             tap(7, "Edit");
             assert!(last().1["text"].as_str().unwrap().contains("Just type it"));
@@ -386,6 +426,12 @@ mod tests {
             assert_eq!((meals()[0].kcal, meals()[0].portion.as_str(), meals()[0].carbs), (680.0, "1 bowl and an egg", 58.0), "a repeated message adds one egg");
             let text = last().1["text"].as_str().unwrap().to_owned();
             assert!(text.contains("Day total: 680 kcal") && text.contains("Added an egg"));
+            tap(7, "Breakdown");
+            let text = last().1["text"].as_str().unwrap().to_owned();
+            assert!(text.contains("• Prawns, 3: 50 kcal") && text.contains("• Egg, 1: 90 kcal"), "{text}");
+            app.db.blocking_lock().execute("DELETE FROM breakdowns", []).unwrap();
+            tap(7, "Breakdown");
+            assert!(last().1["text"].as_str().unwrap().contains("no breakdown for this meal"));
             reply(10, "never mind");
             assert!(last().1["text"].as_str().unwrap().contains("nothing changed"));
             reply(11, "it's 99999");

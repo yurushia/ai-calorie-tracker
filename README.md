@@ -1,6 +1,6 @@
 # Calorie tracker
 
-Photograph a meal, pick breakfast, lunch, dinner or snack, and an AI model estimates the calories. You can correct the numbers before saving. It's one small Rust program with a SQLite file, in one container.
+Photograph a meal, pick breakfast, lunch, dinner or snack, and an AI model estimates the calories. Estimates lean high: three quarters of the way up the likely range. You can correct the numbers before saving. It's one small Rust program with a SQLite file, in one container.
 
 **Goal and weight** works out a daily calorie goal from your details and latest weight (Mifflin-St Jeor formula), shows your weight trend, and downloads your meals and weight as spreadsheets. The scanner also reads photos of nutrition labels.
 
@@ -39,7 +39,7 @@ Send meal photos to a Telegram bot instead of opening the app. The app connects 
 1. In Telegram, send `/newbot` to @BotFather and enter the token in the app under **Settings**.
 2. Message your bot. The app's log (`docker compose logs`) shows your ID. Enter it in **Settings** too.
 
-To correct a meal, tap **Edit** under it and type what to change, such as "I only ate half" or "I also had a fried egg". The AI adjusts the meal, and **AI usage** counts it like a scan.
+Tap **Breakdown** under a meal to see the calories of each part. To correct a meal, tap **Edit** under it and type what to change, such as "I only ate half" or "I also had a fried egg". The AI adjusts the meal, and **AI usage** counts it like a scan.
 
 The bot answers only that account. Only one running copy of the app can use a bot, so make a second bot for testing. Photos sent this way pass through Telegram, and bot chats aren't end-to-end encrypted.
 
