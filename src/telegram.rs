@@ -49,8 +49,10 @@ fn summary(db: &Connection, m: &Meal) -> Result<String, String> {
 
 fn breakdown(items: &[Item]) -> String {
     let lines = items.iter().map(|i| {
-        let amount = if i.amount.is_empty() { String::new() } else { format!(", {}", i.amount) };
-        format!("\n• {}{amount}: {:.0} kcal", i.name, i.kcal)
+        let count = if i.count == 1.0 { String::new() } else { format!("{} × ", (i.count * 100.0).round() / 100.0) };
+        let amount = if i.amount.is_empty() && count.is_empty() { String::new() } else { format!(", {count}{}", i.amount) };
+        let from = match i.source.as_str() { "user" => " (your number)", "label" => " (from a label)", _ => "" };
+        format!("\n• {}{amount}: {:.0} kcal{from}", i.name, i.total())
     });
     format!("\n\nBreakdown{}", lines.collect::<String>())
 }
@@ -212,7 +214,7 @@ impl Bot {
     fn log_photo(&self, message: &Value, sizes: &[Value]) -> Result<(), String> {
         // Telegram sends an album as one message per photo. They share this ID.
         let album = message["media_group_id"].as_str().map(|id| format!("album-{id}"));
-        let foods = {
+        {
             let db = self.app.db.blocking_lock();
             if linked_meal(&db, &key(message))?.is_some() {
                 return Ok(()); // Telegram repeats a message if the app stopped before confirming it
@@ -220,8 +222,7 @@ impl Bot {
             if let Some(album) = &album && linked_meal(&db, album)?.is_some() {
                 return Ok(()); // already logged from an earlier photo
             }
-            user_foods(&db).map_err(text_of)?
-        };
+        }
         self.typing();
         // Telegram offers each photo in several sizes, smallest first.
         let size = |limit: i64| {
@@ -229,7 +230,7 @@ impl Bot {
             sizes.iter().rfind(fits).or(sizes.first()).unwrap_or(&Value::Null)
         };
         let scan = Scan { photo: self.download(size(1280))?, note: message["caption"].as_str().unwrap_or_default().into() };
-        let found = ask_ai(&self.app, &foods, &scan)?;
+        let found = ask_ai(&self.app, &scan)?;
         let photo = self.download(size(400)).unwrap_or_default();
 
         let meal = {
@@ -361,7 +362,7 @@ mod tests {
                         (meal["kcal"], meal["portion"]) = (json!(meal["kcal"].as_f64().unwrap() + 90.0), "1 bowl and an egg".into());
                         meal["items"].as_array_mut().unwrap().push(json!({ "name": "Egg", "amount": "1", "kcal": 90, "source": "user" }));
                     }
-                    "it's 99999" => meal["kcal"] = json!(99999),
+                    "it's 99999" => (meal["kcal"], meal["source"]) = (json!(99999), "user".into()),
                     _ => meal["food"] = "".into(),
                 }
                 meal.as_object_mut().unwrap().extend(json!({ "kcal_low": 0, "kcal_high": 0, "matched": "", "assumptions": "Added an egg" }).as_object().unwrap().clone());
@@ -432,13 +433,13 @@ mod tests {
             assert!(text.contains("Day total: 680 kcal") && text.contains("Added an egg"));
             tap(7, "Breakdown");
             let text = last().1["text"].as_str().unwrap().to_owned();
-            assert!(text.contains("• Prawns, 3: 50 kcal") && text.contains("• Egg, 1: 90 kcal"), "{text}");
+            assert!(text.contains("• Prawns, 3: 50 kcal") && text.contains("• Egg, 1: 90 kcal (your number)"), "{text}");
             app.db.blocking_lock().execute("DELETE FROM breakdowns", []).unwrap();
             tap(7, "Breakdown");
             assert!(last().1["text"].as_str().unwrap().contains("no breakdown for this meal"));
             assert_eq!(
-                user_foods(&app.db.blocking_lock()).unwrap(),
-                "Egg | 1 | 90 kcal | exact\nPrawns | 3 | 50 kcal | guess\nNoodles in gravy | 1 bowl | 540 kcal | guess\nLaksa | 1 bowl | 590 kcal | guess"
+                user_foods(&app.db.blocking_lock()).unwrap().into_iter().map(|(_, f)| (f.name, f.kcal, f.source)).collect::<Vec<_>>(),
+                [("Egg", 90.0, "user"), ("Prawns", 50.0, "guess"), ("Noodles in gravy", 540.0, "guess")].map(|(n, k, s)| (n.into(), k, s.into()))
             );
             reply(10, "never mind");
             assert!(last().1["text"].as_str().unwrap().contains("nothing changed"));

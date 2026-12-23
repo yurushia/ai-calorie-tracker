@@ -254,6 +254,7 @@ $("scan").onclick = async () => {
       `Likely ${show(found.kcal_low)} to ${show(found.kcal_high)} kcal.`,
       found.matched && `Based on ${found.matched}.`,
       found.assumptions,
+      ...found.items.map(i => `• ${i.name}, ${i.count === 1 ? "" : `${Math.round(i.count * 100) / 100} × `}${i.amount}: ${show(i.kcal * i.count)} kcal${{ user: " (your number)", label: " (from a label)" }[i.source] ?? ""}`),
     ].filter(Boolean).join("\n"));
     $("status").scrollIntoView({ block: "start" });
   } catch (err) {
@@ -287,11 +288,13 @@ form.onsubmit = async e => {
   for (const key of ["day", "category", "food", "portion"]) meal[key] = field[key].value.trim();
   for (const key of ["kcal", "protein", "carbs", "fat"]) meal[key] = Number(field[key].value);
   if (!editing) {
-    // Remember the scan's foods, or the user's own number if they typed one.
+    // Remember the scan's foods. The user's own number for the meal only says something about a food if it is the only one.
     const mine = { name: meal.food, amount: meal.portion, kcal: meal.kcal, source: "user" };
+    const [only, ...more] = scanned?.items ?? [];
     if (!scanned) meal.learn = [mine];
-    else if (field.kcal.value !== scanned.shown) meal.learn = [...scanned.learn.slice(1), mine];
-    else meal.learn = scanned.learn.slice(meal.food === scanned.food.trim() ? 0 : 1);
+    else if (more.length || field.kcal.value === scanned.shown) meal.learn = scanned.learn;
+    else if (meal.food !== scanned.food.trim() || meal.portion !== scanned.portion.trim()) meal.learn = [mine];
+    else meal.learn = [{ ...scanned.learn[0], kcal: meal.kcal / only.count, source: "user" }];
   }
   await change(() => api(editing ? `/api/meals/${editing.id}` : "/api/meals", editing ? "PUT" : "POST", meal), meal.day);
 };
