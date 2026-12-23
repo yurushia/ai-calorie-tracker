@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
-const DISHES: &str = include_str!("../dishes.txt");
+const DISHES: &str = include_str!("../dishes.csv");
 const PROMPT: &str = "You estimate calories for meals eaten in Singapore, from one photo. \
 Name the dish as a local would. Judge the portion from the plate, bowl and cutlery. Count everything visible, \
 including drinks, sauces and sides, and allow for cooking oil and coconut milk you cannot see. \
@@ -52,6 +52,7 @@ const JPEG: &str = "data:image/jpeg;base64,";
 
 struct App {
     db: Mutex<Connection>,
+    /// Used until the user uploads a list of their own.
     dishes: String,
     login: Mutex<()>,
     ai_url: String,
@@ -356,6 +357,79 @@ fn csv_cell(text: &str) -> String {
 }
 
 /// The byte order mark makes Excel read Chinese dish names correctly.
+/// Cells of a CSV file. Quoted cells may hold commas, quotes and line breaks.
+fn read_csv(text: &str) -> Vec<Vec<String>> {
+    let (mut rows, mut quoted) = (vec![vec![String::new()]], false);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let row = rows.last_mut().unwrap();
+        match c {
+            '"' if quoted && chars.peek() == Some(&'"') => row.last_mut().unwrap().push(chars.next().unwrap()),
+            '"' => quoted = !quoted,
+            ',' if !quoted => row.push(String::new()),
+            '\n' if !quoted => rows.push(vec![String::new()]),
+            '\r' => {}
+            _ => row.last_mut().unwrap().push(c),
+        }
+    }
+    rows
+}
+
+/// The dish list as the AI reads it, one "food | portion | 123 kcal" a line.
+/// Takes a CSV with food, portion and kcal columns, or a text file already in that form.
+fn dish_lines(text: &str) -> Result<String, String> {
+    let text = text.trim_start_matches('\u{feff}').trim();
+    let rows = read_csv(text);
+    let column = |name: &str| rows[0].iter().position(|cell| cell.trim().eq_ignore_ascii_case(name));
+    let dishes: Vec<Vec<&str>> = if let (Some(food), Some(portion), Some(kcal)) = (column("food"), column("portion"), column("kcal")) {
+        rows[1..].iter().map(|row| [food, portion, kcal].map(|i| row.get(i).map_or("", |cell| cell.as_str())).to_vec()).collect()
+    } else if text.contains('|') {
+        text.lines().map(|line| line.split('|').collect()).collect()
+    } else {
+        return Err("That isn't a dish list. The first row needs the columns food, portion and kcal.".into());
+    };
+    let mut lines = Vec::new();
+    for (i, dish) in dishes.iter().enumerate().filter(|(_, dish)| dish.iter().any(|cell| !cell.trim().is_empty())) {
+        let [food, portion, kcal] = dish[..] else { return Err(format!("Dish {} needs a food, a portion and calories.", i + 1)) };
+        let [food, portion] = [food, portion].map(|cell| cell.split_whitespace().collect::<Vec<_>>().join(" "));
+        let kcal = kcal.trim().trim_end_matches("kcal").trim_end().parse().ok().filter(|kcal| (0.0..=20_000.0).contains(kcal));
+        let (false, Some(kcal)) = (food.is_empty(), kcal) else {
+            return Err(format!("Dish {} ({food}) needs a name, and its calories as a plain number.", i + 1));
+        };
+        let kcal: f64 = kcal;
+        lines.push(format!("{food} | {portion} | {kcal:.0} kcal"));
+    }
+    let lines = lines.join("\n");
+    match lines.len() {
+        0 => Err("That list has no dishes in it.".into()),
+        // The whole list goes to the AI with every photo, so a huge one makes each scan slow and dear.
+        size if size > 150_000 => Err("That list is too long to send with every photo. Keep it under about 2,000 dishes.".into()),
+        _ => Ok(lines),
+    }
+}
+
+/// The list in use: the user's own, or the one that came with the app.
+fn dish_list(app: &App, db: &Connection) -> rusqlite::Result<String> {
+    let text = setting_or(db, "DISHES", &app.dishes)?;
+    Ok(dish_lines(&text).unwrap_or(text))
+}
+
+async fn save_dishes(State(app): Shared, Json(text): Json<String>) -> Result<Json<usize>, Error> {
+    let lines = dish_lines(&text).map_err(|e| Error(StatusCode::BAD_REQUEST, format!("{e} Your list wasn't changed.")))?;
+    save_setting(&*app.db.lock().await, "DISHES", &text)?;
+    Ok(Json(lines.lines().count()))
+}
+
+async fn export_dishes(State(app): Shared) -> Result<impl IntoResponse, Error> {
+    let list = dish_list(&app, &*app.db.lock().await)?;
+    let rows = list.lines().map(|line| {
+        let mut cells = line.splitn(3, " | ");
+        let mut next = || cells.next().unwrap_or_default();
+        format!("{},{},{}\r\n", csv_cell(next()), csv_cell(next()), next().trim_end_matches(" kcal"))
+    });
+    Ok(csv_file("dishes", "food,portion,kcal", rows.collect()))
+}
+
 fn csv_file(name: &str, header: &str, rows: Vec<String>) -> impl IntoResponse + use<> {
     let headers = [
         (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_owned()),
@@ -578,6 +652,7 @@ async fn show_settings(State(app): Shared) -> Result<Json<Value>, Error> {
         "backup_every": backup_every(&db)?,
         "meal_times": meal_times(&db)?,
         "lean": setting_or(&db, "LEAN", "75")?,
+        "dishes": dish_list(&app, &db)?.lines().count(),
         "last_backup": backup_days(&folder).ok().and_then(|days| days.last().cloned()),
         "ai_key": !s.ai_key.is_empty(),
         "ai_model": s.ai_model,
@@ -870,7 +945,8 @@ async fn save_price(State(app): Shared, Json(price): Json<Price>) -> Result<Stat
 }
 
 fn ask_ai(app: &App, scan: &Scan) -> Result<Estimate, String> {
-    let system = format!("{PROMPT}\n\nReference dishes:\n{}", app.dishes);
+    let dishes = dish_list(app, &app.db.blocking_lock()).map_err(|e| Error::from(e).1)?;
+    let system = format!("{PROMPT}\n\nReference dishes:\n{dishes}");
     let content = json!([
         { "type": "image", "source": {
             "type": "base64", "media_type": "image/jpeg", "data": scan.photo.trim_start_matches(JPEG)
@@ -901,9 +977,9 @@ fn lean(found: &mut Estimate, percent: f64) {
 /// Corrects a saved meal from what the user typed. Nothing if they didn't ask for a change.
 fn ask_ai_to_edit(app: &App, meal: &Meal, items: &[Item], words: &str) -> Result<Option<Estimate>, String> {
     let percent = setting_or(&app.db.blocking_lock(), "LEAN", "75").map_err(|e| Error::from(e).1)?;
+    let dishes = dish_list(app, &app.db.blocking_lock()).map_err(|e| Error::from(e).1)?;
     let system = format!(
-        "{EDIT_PROMPT} If you have to estimate something, choose the number {percent}% of the way up its realistic range.\n\nReference dishes:\n{}",
-        app.dishes
+        "{EDIT_PROMPT} If you have to estimate something, choose the number {percent}% of the way up its realistic range.\n\nReference dishes:\n{dishes}"
     );
     let now = json!({ "food": meal.food, "portion": meal.portion, "kcal": meal.kcal, "protein": meal.protein, "carbs": meal.carbs, "fat": meal.fat, "items": items });
     estimate(app, system, json!(format!("Saved meal: {now}\nThe user says: {words}")))
@@ -1018,7 +1094,9 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/weights/{day}", delete(remove_weight))
         .route("/api/export/meals.csv", get(export_meals))
         .route("/api/export/weight.csv", get(export_weights))
+        .route("/api/export/dishes.csv", get(export_dishes))
         .route("/api/export/backup", get(export_backup))
+        .route("/api/dishes", put(save_dishes))
         .route("/api/usage", get(usage).put(save_price))
         .route("/api/settings", get(show_settings).put(save_settings))
         .route("/api/login", get(first_time).post(login))
@@ -1140,6 +1218,7 @@ mod tests {
             let found = ask_ai(&app, &scan).unwrap();
             assert_eq!((found.food.as_str(), found.kcal, found.protein), ("Laksa", 350.0, 10.5), "three quarters of the way up the range");
             assert_eq!(found.items.iter().map(|i| i.kcal.round()).collect::<Vec<_>>(), [233.0, 117.0]);
+            save_setting(&app.db.blocking_lock(), "DISHES", "food,portion,kcal\nKaya toast from my own list,1 set,300").unwrap();
             save_setting(&app.db.blocking_lock(), "LEAN", "0").unwrap();
             assert_eq!(ask_ai(&app, &scan).unwrap().kcal, 200.0, "the slider also works for a matched dish");
             app.settings.write().unwrap().ai_key = "wrong".into();
@@ -1269,7 +1348,7 @@ mod tests {
             };
             let meals = "/api/meals?day=2026-12-22&from=2026-12-21&to=2026-12-27";
             // The last one stands for a route added later.
-            for path in [meals, "/api/meals/1", "/api/scan", "/api/me", "/api/usage", "/api/settings", "/api/export/meals.csv", "/api/export/backup", "/api/not-written-yet"] {
+            for path in [meals, "/api/meals/1", "/api/scan", "/api/me", "/api/usage", "/api/settings", "/api/dishes", "/api/export/dishes.csv", "/api/export/meals.csv", "/api/export/backup", "/api/not-written-yet"] {
                 assert_eq!(get(path, ""), 401, "{path}");
                 assert_eq!(get(path, "session=wrong"), 401, "{path}");
             }
@@ -1426,6 +1505,19 @@ mod tests {
         assert!(set_first_password(&app, "first password").await.ok().unwrap());
         assert!(!set_first_password(&app, "second password").await.ok().unwrap());
         assert!(password_is_right(&app, "first password").await);
+    }
+
+    #[test]
+    fn dish_lists_come_as_csv_or_text() {
+        let csv = "\u{feff}Section,Food,Portion,KCAL\r\nHawker,\"Teh \"\"C\"\",\niced\",1 cup,86.6\r\n,,,\r\nThai,Som tam,1 plate,237\r\n";
+        let lines = "Teh \"C\", iced | 1 cup | 87 kcal\nSom tam | 1 plate | 237 kcal";
+        assert_eq!(dish_lines(csv).unwrap(), lines);
+        assert_eq!(dish_lines(&format!("{lines}\r\n")).unwrap(), lines, "the older text format");
+        assert!(dish_lines(DISHES).unwrap().lines().count() > 100, "the built-in list");
+        for bad in ["", "food,portion,kcal", "food,kcal\nLaksa,600", "food,portion,kcal\nLaksa,1 bowl,lots", "food,portion,kcal\n,1 bowl,600", "food,portion,kcal\nLaksa,1 bowl", "Laksa | 600 kcal", "food,portion,kcal\nLaksa,1 bowl,NaN"] {
+            assert!(dish_lines(bad).is_err(), "{bad}");
+        }
+        assert!(dish_lines(&format!("food,portion,kcal\n{}", "Laksa,1 bowl,600\n".repeat(9000))).unwrap_err().contains("too long"));
     }
 
     #[test]

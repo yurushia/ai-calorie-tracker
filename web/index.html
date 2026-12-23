@@ -180,6 +180,15 @@
       <p id="lean-example" class="quiet"></p>
     </section>
     <section>
+      <h3>Dish list</h3>
+      <p class="quiet">The AI checks your photos against <span id="dish-count"></span> dishes with known calories.</p>
+      <label class="photo drop"><input id="dish-file" type="file" accept=".csv,.txt" aria-describedby="dish-status dish-error"><span>Drop your list here, or tap to choose</span></label>
+      <p id="dish-status" class="status" role="status"></p>
+      <p id="dish-error" class="error" role="alert"></p>
+      <a href="/api/export/dishes.csv" download>Download the list</a>
+      <p class="quiet">A CSV file with the columns food, portion and kcal. You can edit it in Excel. A new list replaces this one straight away.</p>
+    </section>
+    <section>
       <h3>Meal times</h3>
       <div class="times"><span>Breakfast</span> <input name="meal_times" type="time" aria-label="Breakfast starts" required> <span>to</span> <input name="meal_times" type="time" aria-label="Breakfast ends" required></div>
       <div class="times"><span>Lunch</span> <input name="meal_times" type="time" aria-label="Lunch starts" required> <span>to</span> <input name="meal_times" type="time" aria-label="Lunch ends" required></div>

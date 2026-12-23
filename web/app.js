@@ -442,6 +442,8 @@ async function fillSettings() {
   options.reset();
   for (const key of ["ai_model", "telegram_user", "backup_every", "lean"]) options.elements[key].value = saved[key];
   for (const key of ["ai_key", "telegram_token"]) options.elements[key].placeholder = saved[key] ? "Saved. Type to replace it" : "Not set";
+  $("dish-count").textContent = saved.dishes.toLocaleString("en-SG");
+  $("dish-status").textContent = $("dish-error").textContent = "";
   showLean();
   mealTimes = saved.meal_times;
   options.elements.meal_times.forEach((input, i) => input.value = mealTimes[i]);
@@ -449,6 +451,20 @@ async function fillSettings() {
   $("last-backup").textContent = last ? `Last automatic backup: ${last}. The latest two are kept.` : "No automatic backup yet. If this stays here for an hour, check the server log.";
   $("bot-off").hidden = !saved.telegram_token;
 }
+
+$("dish-file").onchange = async ({ target }) => {
+  const [file] = target.files;
+  if (!file) return;
+  $("dish-status").textContent = $("dish-error").textContent = "";
+  try {
+    const count = (await api("/api/dishes", "PUT", await file.text())).toLocaleString("en-SG");
+    $("dish-count").textContent = count;
+    $("dish-status").textContent = `Your new list is in use, with ${count} dishes.`;
+  } catch (err) {
+    $("dish-error").textContent = err.message;
+  }
+  target.value = ""; // so the same file can be chosen again after a fix
+};
 
 $("settings-open").onclick = async () => {
   $("settings-error").textContent = $("settings-status").textContent = "";

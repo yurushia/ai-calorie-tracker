@@ -55,7 +55,7 @@ Photos are shrunk in the browser, which also removes their location data. A 1024
 
 ## Dish list
 
-The AI gets a list of dishes with known calories. To use your own, put a `dishes.txt` in the `data` folder, in the same format as the one here, and restart the app.
+The AI gets a list of dishes with known calories with every photo. To use your own, open Settings > Dish list and drop in a CSV file with the columns `food`, `portion` and `kcal`. Download the current list there to start from it. A longer list makes each scan cost a little more.
 
 The built-in list uses Taiwan FDA food composition data ([data.gov.tw 8543](https://data.gov.tw/dataset/8543), Open Government Data License, version 1.0) and estimates made from USDA FoodData Central ingredients (public domain). Portions are approximate.
 
