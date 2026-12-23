@@ -156,30 +156,6 @@
   <p id="usage-error" class="error" role="alert"></p>
 </dialog>
 
-<dialog id="foods" aria-labelledby="foods-title">
-  <div class="sheet-head">
-    <h2 id="foods-title">My foods</h2>
-    <button type="button" id="foods-close" class="icon" aria-label="Close"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
-  </div>
-  <p class="quiet">The app remembers each dish and extra from your meals, for one unit, and uses them in the next scan. Your own numbers are used as they are. The AI's guesses can move with the slider until you save your own number.</p>
-  <section>
-    <h3>Add a food</h3>
-    <form id="food-add" class="food">
-      <label class="wide-row">Name <input name="name" maxlength="200" autocomplete="off" required></label>
-      <label>Amount <input name="amount" maxlength="200" autocomplete="off" placeholder="1 stick"></label>
-      <label>Calories <input name="kcal" type="number" inputmode="decimal" min="0" max="20000" step="any" required></label>
-      <button class="soft">Add</button>
-    </form>
-    <p id="foods-status" class="status" role="status"></p>
-    <p id="foods-error" class="error" role="alert"></p>
-  </section>
-  <section>
-    <label>Search <input id="food-search" type="search" autocomplete="off"></label>
-    <p id="foods-empty" class="quiet"></p>
-    <div id="food-list"></div>
-  </section>
-</dialog>
-
 <dialog id="settings" aria-labelledby="settings-title">
   <div class="sheet-head">
     <h2 id="settings-title">Settings</h2>
@@ -202,7 +178,6 @@
       <label>Where to count in the likely range <input name="lean" type="range" min="0" max="100" step="5" aria-describedby="lean-example"></label>
       <p class="ends" aria-hidden="true"><span>Lowest</span><span>Highest</span></p>
       <p id="lean-example" class="quiet"></p>
-      <button type="button" id="foods-open" class="soft">See and change my foods</button>
     </section>
     <section>
       <h3>Meal times</h3>

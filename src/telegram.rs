@@ -49,10 +49,8 @@ fn summary(db: &Connection, m: &Meal) -> Result<String, String> {
 
 fn breakdown(items: &[Item]) -> String {
     let lines = items.iter().map(|i| {
-        let count = if i.count == 1.0 { String::new() } else { format!("{} × ", (i.count * 100.0).round() / 100.0) };
-        let amount = if i.amount.is_empty() && count.is_empty() { String::new() } else { format!(", {count}{}", i.amount) };
-        let from = match i.source.as_str() { "user" => " (your number)", "label" => " (from a label)", _ => "" };
-        format!("\n• {}{amount}: {:.0} kcal{from}", i.name, i.total())
+        let amount = if i.amount.is_empty() { String::new() } else { format!(", {}", i.amount) };
+        format!("\n• {}{amount}: {:.0} kcal", i.name, i.kcal)
     });
     format!("\n\nBreakdown{}", lines.collect::<String>())
 }
@@ -188,7 +186,7 @@ impl Bot {
             return Ok(()); // Telegram sent it twice; a second egg would be wrong
         }
         self.typing();
-        let Some(mut new) = ask_ai_to_edit(&self.app, &meal, &items, words)? else {
+        let Some(new) = ask_ai_to_edit(&self.app, &meal, &items, words)? else {
             return Err("I didn't find a change to the food, amount or numbers in that, so nothing changed. For the meal type, use the buttons.".into());
         };
         (meal.food, meal.portion, meal.kcal) = (new.food, new.portion, new.kcal);
@@ -198,9 +196,6 @@ impl Bot {
             let both = db.transaction().map_err(text_of)?;
             update_meal(&both, meal.id, &meal).map_err(text_of)?;
             save_items(&both, meal.id, &new.items).map_err(text_of)?;
-            // The meal's numbers have leaned already, so only what the user said is worth remembering.
-            new.learn.retain(|f| f.source != "guess");
-            learn(&both, &new.learn).map_err(text_of)?;
             link(&both, &key(message), meal.id)?;
             both.commit().map_err(text_of)?;
         }
@@ -214,7 +209,7 @@ impl Bot {
     fn log_photo(&self, message: &Value, sizes: &[Value]) -> Result<(), String> {
         // Telegram sends an album as one message per photo. They share this ID.
         let album = message["media_group_id"].as_str().map(|id| format!("album-{id}"));
-        {
+        let saved = {
             let db = self.app.db.blocking_lock();
             if linked_meal(&db, &key(message))?.is_some() {
                 return Ok(()); // Telegram repeats a message if the app stopped before confirming it
@@ -222,7 +217,8 @@ impl Bot {
             if let Some(album) = &album && linked_meal(&db, album)?.is_some() {
                 return Ok(()); // already logged from an earlier photo
             }
-        }
+            saved_meals(&db).map_err(text_of)?
+        };
         self.typing();
         // Telegram offers each photo in several sizes, smallest first.
         let size = |limit: i64| {
@@ -230,8 +226,10 @@ impl Bot {
             sizes.iter().rfind(fits).or(sizes.first()).unwrap_or(&Value::Null)
         };
         let scan = Scan { photo: self.download(size(1280))?, note: message["caption"].as_str().unwrap_or_default().into() };
-        let found = ask_ai(&self.app, &scan)?;
-        let photo = self.download(size(400)).unwrap_or_default();
+        let found = ask_ai(&self.app, &saved, &scan)?;
+        // The meal is paid for by now, so a failed download falls back to the large photo.
+        let small = size(400);
+        let photo = self.download(small).or_else(|_| self.download(small)).unwrap_or(scan.photo);
 
         let meal = {
             let mut db = self.app.db.blocking_lock();
@@ -259,7 +257,6 @@ impl Bot {
             let both = db.transaction().map_err(text_of)?;
             meal.id = insert_meal(&both, &meal).map_err(text_of)?;
             save_items(&both, meal.id, &found.items).map_err(text_of)?;
-            learn(&both, &found.learn).map_err(text_of)?;
             link(&both, &key(message), meal.id)?;
             if let Some(album) = &album {
                 link(&both, album, meal.id)?;
@@ -360,9 +357,9 @@ mod tests {
                 match words {
                     "I also had an egg" => {
                         (meal["kcal"], meal["portion"]) = (json!(meal["kcal"].as_f64().unwrap() + 90.0), "1 bowl and an egg".into());
-                        meal["items"].as_array_mut().unwrap().push(json!({ "name": "Egg", "amount": "1", "kcal": 90, "source": "user" }));
+                        meal["items"].as_array_mut().unwrap().push(json!({ "name": "Egg", "amount": "1", "kcal": 90 }));
                     }
-                    "it's 99999" => (meal["kcal"], meal["source"]) = (json!(99999), "user".into()),
+                    "it's 99999" => meal["kcal"] = json!(99999),
                     _ => meal["food"] = "".into(),
                 }
                 meal.as_object_mut().unwrap().extend(json!({ "kcal_low": 0, "kcal_high": 0, "matched": "", "assumptions": "Added an egg" }).as_object().unwrap().clone());
@@ -379,7 +376,7 @@ mod tests {
         let router = Router::new()
             .route("/ai", post(ai))
             .route("/botTOKEN/{method}", post(telegram))
-            .route("/file/botTOKEN/{name}", get(|Path(name): Path<String>| async move { [b"\xff\xd8\xff".as_slice(), name.as_bytes()].concat() }))
+            .route("/file/botTOKEN/{name}", get(|Path(name): Path<String>| async move { [if name == "broken" { b"".as_slice() } else { b"\xff\xd8\xff" }, name.as_bytes()].concat() }))
             .with_state(sent.clone());
         tokio::spawn(async { axum::serve(listener, router).await });
 
@@ -433,14 +430,10 @@ mod tests {
             assert!(text.contains("Day total: 680 kcal") && text.contains("Added an egg"));
             tap(7, "Breakdown");
             let text = last().1["text"].as_str().unwrap().to_owned();
-            assert!(text.contains("• Prawns, 3: 50 kcal") && text.contains("• Egg, 1: 90 kcal (your number)"), "{text}");
+            assert!(text.contains("• Prawns, 3: 50 kcal") && text.contains("• Egg, 1: 90 kcal"), "{text}");
             app.db.blocking_lock().execute("DELETE FROM breakdowns", []).unwrap();
             tap(7, "Breakdown");
             assert!(last().1["text"].as_str().unwrap().contains("no breakdown for this meal"));
-            assert_eq!(
-                user_foods(&app.db.blocking_lock()).unwrap().into_iter().map(|(_, f)| (f.name, f.kcal, f.source)).collect::<Vec<_>>(),
-                [("Egg", 90.0, "user"), ("Prawns", 50.0, "guess"), ("Noodles in gravy", 540.0, "guess")].map(|(n, k, s)| (n.into(), k, s.into()))
-            );
             reply(10, "never mind");
             assert!(last().1["text"].as_str().unwrap().contains("nothing changed"));
             reply(11, "it's 99999");
@@ -462,6 +455,11 @@ mod tests {
             app.db.blocking_lock().execute_batch("DELETE FROM meals; INSERT INTO meals VALUES (1, '2026-12-23', 'Lunch', 'Another', '', 1, 0, 0, 0, '')").unwrap();
             tap(7, "Yes");
             assert_eq!(meals().len(), 1, "old buttons never touch a newer meal with a reused number");
+            let mut broken = photo(7, 7);
+            broken["message"]["message_id"] = 31.into();
+            broken["message"]["photo"][0]["file_id"] = "broken".into();
+            bot.handle(&broken);
+            assert_eq!(meals()[1].photo, format!("{JPEG}{}", BASE64_STANDARD.encode(b"\xff\xd8\xffbig")), "a meal never loses its photo silently");
         })
         .await
         .unwrap();
