@@ -21,7 +21,7 @@ Run the same line again to update. Your meals, settings and backups are in the `
 
 To bring meals from another copy of the app, stop both, put its `meals.db` in `data`, then run the line again.
 
-Everything is set in the app and takes effect without a restart. The password and keys are stored in the database, so keep backups private. A restart signs everyone out.
+Everything is set in the app and takes effect without a restart. **Meal times** decide whether a new meal counts as breakfast, lunch, dinner or a snack. The password and keys are stored in the database, so keep backups private. A restart signs everyone out.
 
 Forgot the password? This prints a new one and keeps your meals and settings:
 

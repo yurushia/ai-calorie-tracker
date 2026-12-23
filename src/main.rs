@@ -158,6 +158,7 @@ struct NewSettings {
     telegram_user: String,
     telegram_off: bool,
     backup_every: String,
+    meal_times: [String; 6],
 }
 
 #[derive(Deserialize)]
@@ -390,9 +391,37 @@ fn copy_db(db: &Connection, to: &FilePath) -> Result<(), AnyError> {
     Ok(fs::rename(unfinished, to)?)
 }
 
+fn setting_or(db: &Connection, name: &str, default: &str) -> rusqlite::Result<String> {
+    db.query_row("SELECT coalesce((SELECT value FROM settings WHERE name = ?), ?)", [name, default], |r| r.get(0))
+}
+
 /// Days between automatic backups, as chosen in the settings.
 fn backup_every(db: &Connection) -> rusqlite::Result<String> {
-    db.query_row("SELECT coalesce((SELECT value FROM settings WHERE name = 'BACKUP_EVERY'), '7')", [], |r| r.get(0))
+    setting_or(db, "BACKUP_EVERY", "7")
+}
+
+/// When breakfast, lunch and dinner start and end, in that order, like "05:00".
+fn meal_times(db: &Connection) -> rusqlite::Result<Vec<String>> {
+    Ok(setting_or(db, "MEAL_TIMES", "05:00 11:00 11:00 16:00 16:00 22:00")?.split(' ').map(String::from).collect())
+}
+
+/// The end isn't included. A meal may run past midnight.
+fn within(time: &str, from: &str, to: &str) -> bool {
+    if from < to { from <= time && time < to } else { from <= time || time < to }
+}
+
+/// The web page's `mealAt` follows the same rule.
+fn meal_at(times: &[String], time: &str) -> &'static str {
+    let mut meals = ["Breakfast", "Lunch", "Dinner"].into_iter().zip(times.chunks(2));
+    meals.find(|(_, t)| within(time, &t[0], &t[1])).map_or("Snack", |(meal, _)| meal)
+}
+
+fn meal_times_are_valid(times: &[String; 6]) -> bool {
+    let is_time = |t: &String| matches!(t.as_bytes(), [h @ b'0'..=b'2', m @ b'0'..=b'9', b':', b'0'..=b'5', b'0'..=b'9'] if *h < b'2' || *m < b'4');
+    let meals = || times.chunks(2).enumerate();
+    // Two meals overlap when one starts during the other.
+    let overlap = meals().any(|(i, a)| a[0] == a[1] || meals().any(|(j, b)| i != j && within(&b[0], &a[0], &a[1])));
+    times.iter().all(is_time) && !overlap
 }
 
 /// Makes a backup if the newest one is old enough, and keeps the newest two.
@@ -514,6 +543,7 @@ async fn show_settings(State(app): Shared) -> Result<Json<Value>, Error> {
     let folder = backup_folder(&db);
     Ok(Json(json!({
         "backup_every": backup_every(&db)?,
+        "meal_times": meal_times(&db)?,
         "last_backup": backup_days(&folder).ok().and_then(|days| days.last().cloned()),
         "ai_key": !s.ai_key.is_empty(),
         "ai_model": s.ai_model,
@@ -586,6 +616,10 @@ async fn save_settings(State(app): Shared, headers: HeaderMap, Json(new): Json<N
         return Err(bad("Choose how often to back up."));
     }
     changes.push(("BACKUP_EVERY", new.backup_every));
+    if !meal_times_are_valid(&new.meal_times) {
+        return Err(bad("Meal times can't overlap, and each needs a different start and end."));
+    }
+    changes.push(("MEAL_TIMES", new.meal_times.join(" ")));
 
     let all = db.transaction()?;
     for (name, value) in changes {
@@ -628,7 +662,7 @@ async fn list(State(app): Shared, Query(range): Query<Range>) -> Result<Json<Val
         .query_map([&range.from, &range.to], |r| Ok((r.get::<_, String>(0)?, json!(r.get::<_, f64>(1)?))))?
         .collect::<Result<serde_json::Map<_, _>, _>>()?;
     let goal = daily_goal(&db)?.map(|(goal, _)| goal);
-    Ok(Json(json!({ "meals": meals, "days": days, "goal": goal })))
+    Ok(Json(json!({ "meals": meals, "days": days, "goal": goal, "meal_times": meal_times(&db)? })))
 }
 
 fn read_meal(r: &Row) -> rusqlite::Result<Meal> {
@@ -1139,7 +1173,8 @@ mod tests {
 
             let save = |cookie: &str, changes: Value| {
                 let mut body = json!({ "current_password": "test-password", "app_password": "", "ai_key": "", "ai_model": "test-model",
-                    "telegram_token": "", "telegram_user": "", "telegram_off": false, "backup_every": "14" });
+                    "telegram_token": "", "telegram_user": "", "telegram_off": false, "backup_every": "14",
+                    "meal_times": ["06:00", "10:00", "11:30", "14:00", "18:00", "21:00"] });
                 body.as_object_mut().unwrap().extend(changes.as_object().unwrap().clone());
                 agent.put(format!("{url}/api/settings")).header("Cookie", cookie).send_json(body).unwrap()
             };
@@ -1153,6 +1188,7 @@ mod tests {
                 (json!({ "ai_key": "sk-ant-x", "telegram_token": "12:typo" }), 400),
                 (json!({ "ai_model": "" }), 400),
                 (json!({ "ai_key": "sk-ant-x", "backup_every": "0" }), 400),
+                (json!({ "ai_key": "sk-ant-x", "meal_times": ["06:00", "12:00", "11:30", "14:00", "18:00", "21:00"] }), 400),
                 (json!({ "telegram_token": "12:a/../b" }), 400),
                 (json!({ "ai_key": "sk-ant-x", "telegram_user": "@han" }), 400),
             ] {
@@ -1166,7 +1202,7 @@ mod tests {
             let s = app.settings();
             assert_eq!((s.ai_key.as_str(), s.telegram_token.as_str(), s.telegram_user), ("sk-ant-new", "12:aB-_", Some(7)));
             let shown = agent.get(format!("{url}/api/settings")).header("Cookie", &fresh).call().unwrap().body_mut().read_to_string().unwrap();
-            assert!(shown.contains(r#""backup_every":"14""#), "{shown}");
+            assert!(shown.contains(r#""backup_every":"14""#) && shown.contains(r#""11:30","14:00","18:00""#), "{shown}");
             assert!(!shown.contains("sk-ant") && !shown.contains("aB-_") && !shown.contains("a new password"), "{shown}");
             let off = json!({ "current_password": "a new password", "telegram_off": true, "telegram_user": "7" });
             assert_eq!(save(&fresh, off).status().as_u16(), 204);
@@ -1174,6 +1210,20 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn meal_times_pick_the_meal() {
+        let times = |all: &str| <[String; 6]>::try_from(all.split(' ').map(String::from).collect::<Vec<_>>()).unwrap();
+        let late = times("06:00 10:00 11:30 14:00 18:00 01:00");
+        for (time, meal) in [("06:00", "Breakfast"), ("10:00", "Snack"), ("13:59", "Lunch"), ("16:30", "Snack"), ("18:00", "Dinner"), ("00:30", "Dinner"), ("01:00", "Snack")] {
+            assert_eq!(meal_at(&late, time), meal, "{time}");
+        }
+        assert!(meal_times_are_valid(&late) && meal_times_are_valid(&times("05:00 11:00 11:00 16:00 16:00 22:00")));
+        for bad in ["06:00 06:00 11:30 14:00 18:00 21:00", "06:00 12:00 11:30 14:00 18:00 21:00", "06:00 10:00 11:30 14:00 18:00 07:00",
+            "06:00 10:00 11:30 14:00 11:30 14:00", "6:00 10:00 11:30 14:00 18:00 21:00", "06:00 10:00 11:30 14:00 18:00 24:00"] {
+            assert!(!meal_times_are_valid(&times(bad)), "{bad}");
+        }
     }
 
     #[test]

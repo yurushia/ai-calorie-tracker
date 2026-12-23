@@ -218,20 +218,15 @@ impl Bot {
 
         let meal = {
             let mut db = self.app.db.blocking_lock();
-            // Singapore time, from when the photo was sent. The hours match the web page's.
-            let (day, hour): (String, i64) = db
+            // Singapore time, from when the photo was sent.
+            let (day, time): (String, String) = db
                 .query_row(
-                    "SELECT date(?1, 'unixepoch', '+8 hours'), CAST(strftime('%H', ?1, 'unixepoch', '+8 hours') AS INTEGER)",
+                    "SELECT date(?1, 'unixepoch', '+8 hours'), strftime('%H:%M', ?1, 'unixepoch', '+8 hours')",
                     [message["date"].as_i64()],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .map_err(text_of)?;
-            let category = match hour {
-                5..11 => "Breakfast",
-                11..16 => "Lunch",
-                16..22 => "Dinner",
-                _ => "Snack",
-            };
+            let category = meal_at(&meal_times(&db).map_err(text_of)?, &time);
             let mut meal = Meal {
                 id: 0,
                 day,

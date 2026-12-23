@@ -3,6 +3,12 @@ const form = $("meal"), field = form.elements;
 const iso = d => d.toLocaleDateString("sv-SE"); // YYYY-MM-DD in local time
 const shift = (day, n) => { const d = new Date(day + "T12:00"); d.setDate(d.getDate() + n); return iso(d); };
 const show = n => Math.round(n).toLocaleString("en-SG");
+let mealTimes = [];
+// The server's `meal_at` follows the same rule for Telegram.
+const mealAt = time => ["Breakfast", "Lunch", "Dinner"].find((_, i) => {
+  const [from, to] = mealTimes.slice(i * 2);
+  return from < to ? from <= time && time < to : from <= time || time < to;
+}) ?? "Snack";
 let today = iso(new Date()), day = today, shown = day, resume = null, editing = null, photo = "", large = "", opened = 0;
 
 function el(tag, props = {}, ...children) {
@@ -70,6 +76,7 @@ async function load() {
     $("app").hidden = false;
     $("problem").textContent = "";
     shown = day;
+    mealTimes = data.meal_times;
     render(data, monday);
   } catch (err) {
     if (wanted === day) day = shown; // the page still shows the last day that loaded
@@ -186,8 +193,7 @@ function open(meal, category) {
   $("details").hidden = !meal;
   $("delete").hidden = !meal;
   setPhoto(meal?.photo ?? "", "");
-  const hour = new Date().getHours();
-  fill(meal ?? { day, category: category ?? (hour < 5 ? "Snack" : hour < 11 ? "Breakfast" : hour < 16 ? "Lunch" : hour < 22 ? "Dinner" : "Snack") });
+  fill(meal ?? { day, category: category ?? mealAt(new Date().toTimeString().slice(0, 5)) });
   $("sheet").showModal();
 }
 $("add").onclick = () => { checkDate(); open(); };
@@ -422,6 +428,8 @@ async function fillSettings() {
   options.reset();
   for (const key of ["ai_model", "telegram_user", "backup_every"]) options.elements[key].value = saved[key];
   for (const key of ["ai_key", "telegram_token"]) options.elements[key].placeholder = saved[key] ? "Saved. Type to replace it" : "Not set";
+  mealTimes = saved.meal_times;
+  options.elements.meal_times.forEach((input, i) => input.value = mealTimes[i]);
   const last = saved.last_backup && new Date(saved.last_backup + "T12:00").toLocaleDateString("en-SG", { day: "numeric", month: "short", year: "numeric" });
   $("last-backup").textContent = last ? `Last automatic backup: ${last}. The latest two are kept.` : "No automatic backup yet. If this stays here for an hour, check the server log.";
   $("bot-off").hidden = !saved.telegram_token;
@@ -444,7 +452,7 @@ options.onsubmit = async e => {
   $("settings-error").textContent = $("settings-status").textContent = "";
   button.disabled = true;
   try {
-    await api("/api/settings", "PUT", { ...Object.fromEntries(new FormData(options)), telegram_off: options.elements.telegram_off.checked });
+    await api("/api/settings", "PUT", { ...Object.fromEntries(new FormData(options)), meal_times: new FormData(options).getAll("meal_times"), telegram_off: options.elements.telegram_off.checked });
     await fillSettings();
     $("settings-status").textContent = "Saved. Telegram changes can take up to a minute.";
   } catch (err) {
