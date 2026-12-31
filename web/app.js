@@ -295,12 +295,12 @@ form.onsubmit = async e => {
   await change(() => api(editing ? `/api/meals/${editing.id}` : "/api/meals", editing ? "PUT" : "POST", meal), meal.day);
 };
 
-// It copies the saved meal, so unsaved edits hide it rather than being dropped.
+// It copies the saved meal, breakfast staying breakfast whatever the time, so unsaved edits hide it rather than being dropped.
 form.addEventListener("input", () => { $("again").hidden = true; });
 $("again").onclick = () => {
   const meal = editing;
   checkDate();
-  change(() => api("/api/meals", "POST", { ...meal, day: today, category: mealAt(new Date().toTimeString().slice(0, 5)) }), today);
+  change(() => api("/api/meals", "POST", { ...meal, day: today }), today);
 };
 
 $("delete").onclick = () => {

@@ -1,6 +1,6 @@
 # Calorie tracker
 
-Photograph a meal, pick breakfast, lunch, dinner or snack, and an AI model estimates the calories. A slider in **Settings** sets whether estimates count low or high in their likely range. You can correct the numbers before saving. To eat something again, open it on an earlier day and choose **Log again today**. It's one small Rust program with a SQLite file, in one container.
+Photograph a meal, pick breakfast, lunch, dinner or snack, and an AI model estimates the calories. A slider in **Settings** sets whether estimates count low or high in their likely range. You can correct the numbers before saving. To eat something again, open it on an earlier day and choose **Log again today**. It keeps its meal, so a breakfast is logged as breakfast at any time of day. It's one small Rust program with a SQLite file, in one container.
 
 **Goal and weight** works out a daily calorie goal from your details and latest weight (Mifflin-St Jeor formula), shows your weight trend, and downloads your meals and weight as spreadsheets. The scanner also reads photos of nutrition labels.
 
@@ -34,10 +34,12 @@ Photos are read by Claude Haiku 5.5 through the Anthropic API.
 
 ## Telegram bot (optional)
 
-Send meal photos to a Telegram bot instead of opening the app. The app connects out to Telegram, so no port needs opening.
+Send meal photos, or type what you ate, to a Telegram bot instead of opening the app. The app connects out to Telegram, so no port needs opening.
 
 1. In Telegram, send `/newbot` to @BotFather and enter the token in the app under **Settings**.
 2. Message your bot. The app's log (`docker compose logs`) shows your ID. Enter it in **Settings** too.
+
+No photo? Type what you had, such as "2 slices of toast for breakfast", and the AI estimates and logs it. If you don't say which meal it was, the time you sent it decides. To log another day, name it, such as "1 Yakult for yesterday's snack" or "laksa for lunch on 27 December". Photo captions work the same way. **AI usage** counts it like a scan.
 
 Tap **Breakdown** under a meal to see the calories of each part. To correct a meal, tap **Edit** under it and type what to change, such as "I only ate half" or "I also had a fried egg". The AI adjusts the meal, and **AI usage** counts it like a scan.
 

@@ -28,16 +28,29 @@ If a dish in the reference list matches, start from its calories, adjust for the
 and put its name in `matched`; otherwise leave `matched` empty. \
 If the photo shows a nutrition label, copy its numbers instead of estimating: use the per-serving column, \
 multiply by the servings eaten if the note says so, otherwise assume one serving, and say which in `portion`. \
-The user's note overrides what you see, for example `ate half`. State what you had to assume in `assumptions`, \
-in under 20 words. \
+The user's note overrides what you see, for example `ate half`. \
+If there is no food in the photo, return an empty `food` and zeros.";
+
+const TEXT_PROMPT: &str = "You estimate calories for food and drink eaten in Singapore, from what the user typed. There is no photo. \
+Name the dish as a local would. Use the amounts the user gives, otherwise assume one ordinary serving. \
+Count spreads, sauces, sugar and cooking oil only if the user names them or the dish normally has them. \
+If a dish in the reference list matches, start from its calories, adjust for the amount and extras, \
+and put its name in `matched`; otherwise leave `matched` empty. Calories the user gives are final. \
+If the words name no food or drink, only ask a question, or only correct an earlier meal, return an empty `food` and zeros.";
+
+/// Follows either prompt above.
+const RULES: &str = "State what you had to assume in `assumptions`, in under 20 words. \
+If the user says which meal it was, put Breakfast, Lunch, Dinner or Snack in `meal`; otherwise leave `meal` empty. \
+If the user says which day it was, such as `yesterday`, `on Monday` or `27 December`, put that date in `eaten_on` as YYYY-MM-DD, \
+going by the list of recent days. A date without a year is the latest one that isn't in the future. If the user names no day, leave `eaten_on` empty. \
+The day and the meal are never part of `food` or `portion`. \
 In `items`, list the base dish and its extras, each once with its amount and calories. \
 Keep an ordinary dish whole: lontong, laksa or chicken rice is one item, never its gravy, rice cake or oil. \
 Anything added to the usual dish is its own item: tom yum noodles with fried egg and shrimp are `Tom yum noodles`, `Fried egg` and `Shrimp`. \
 A box or plate of separate foods has no base dish: list the rice and each kind of stick, meat, side or drink. \
 Include every food the note names. If the reference list has an item, use its calories. At most 20 items, and they must add up to kcal. \
 kcal is your best estimate, and kcal_low and kcal_high are a realistic range around it. \
-If the calories come from a label or the user's note, set all three to the same number. Macros are grams. \
-If there is no food in the photo, return an empty `food` and zeros.";
+If the calories come from a label or the user's note, set all three to the same number. Macros are grams.";
 
 const EDIT_PROMPT: &str = "You correct one saved meal eaten in Singapore. You get the meal as it is saved now, and what the user says \
 is wrong or missing. Return the whole meal after the correction. Change only what the user's words affect, and copy everything else exactly. \
@@ -45,7 +58,7 @@ If the amount eaten changes, scale kcal and every macro from the saved numbers, 
 If something was added or left out, add or subtract its calories and macros, and mention it in `portion`. \
 If it was a different dish, rename it and estimate it again, using the reference list if it has that dish. \
 Numbers the user gives are final. Correct `items`, its parts, in the same way, so that they add up to the new kcal. \
-If `items` is empty, split the corrected meal into its parts. In `assumptions`, say what you changed, in under 20 words. \
+If `items` is empty, split the corrected meal into its parts. In `assumptions`, say what you changed, in under 20 words. Leave `meal` and `eaten_on` empty. \
 If the user's words don't ask for a change to the food, amount or numbers, return an empty `food` and zeros.";
 
 const JPEG: &str = "data:image/jpeg;base64,";
@@ -127,6 +140,12 @@ struct Estimate {
     fat: f64,
     matched: String,
     assumptions: String,
+    /// Which meal the user said it was, or empty.
+    #[serde(default)]
+    meal: String,
+    /// The date the user said it was, or empty. Only the Telegram bot uses it; the web page has its own date field.
+    #[serde(default)]
+    eaten_on: String,
     #[serde(default)]
     items: Vec<Item>,
 }
@@ -188,6 +207,9 @@ struct NewSettings {
 struct Scan {
     photo: String,
     note: String,
+    /// Today and the days before it with their dates, so the AI can work out "yesterday". Set by the Telegram bot.
+    #[serde(skip)]
+    days: String,
 }
 
 #[derive(Deserialize)]
@@ -944,16 +966,23 @@ async fn save_price(State(app): Shared, Json(price): Json<Price>) -> Result<Stat
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Estimates a meal from its photo, or from the note alone if there is no photo.
 fn ask_ai(app: &App, scan: &Scan) -> Result<Estimate, String> {
     let dishes = dish_list(app, &app.db.blocking_lock()).map_err(|e| Error::from(e).1)?;
-    let system = format!("{PROMPT}\n\nReference dishes:\n{dishes}");
-    let content = json!([
-        { "type": "image", "source": {
-            "type": "base64", "media_type": "image/jpeg", "data": scan.photo.trim_start_matches(JPEG)
-        }},
-        { "type": "text", "text": format!("Note from the user: {}", if scan.note.is_empty() { "none" } else { &scan.note }) }
-    ]);
-    let mut found = estimate(app, system, content)?.ok_or("No food found in that photo. Try another, or enter the meal yourself.")?;
+    let (prompt, content, nothing) = if scan.photo.is_empty() {
+        let content = json!(format!("The user typed: {}", scan.note));
+        (TEXT_PROMPT, content, "I didn't find any food or drink in that, so nothing was logged. Type what you had, such as \"2 slices of toast for breakfast\". To correct a meal, tap Edit under it.")
+    } else {
+        let content = json!([
+            { "type": "image", "source": {
+                "type": "base64", "media_type": "image/jpeg", "data": scan.photo.trim_start_matches(JPEG)
+            }},
+            { "type": "text", "text": format!("Note from the user: {}", if scan.note.is_empty() { "none" } else { &scan.note }) }
+        ]);
+        (PROMPT, content, "No food found in that photo. Try another, or enter the meal yourself.")
+    };
+    let system = format!("{prompt} {RULES}\n\nRecent days: {}\n\nReference dishes:\n{dishes}", if scan.days.is_empty() { "not known" } else { &scan.days });
+    let mut found = estimate(app, system, content)?.ok_or(nothing)?;
     let percent = setting_or(&app.db.blocking_lock(), "LEAN", "75").map_err(|e| Error::from(e).1)?;
     lean(&mut found, percent.parse().unwrap_or(75.0));
     Ok(found)
@@ -989,13 +1018,13 @@ fn ask_ai_to_edit(app: &App, meal: &Meal, items: &[Item], words: &str) -> Result
 fn estimate(app: &App, system: String, content: Value) -> Result<Option<Estimate>, String> {
     let settings = app.settings();
     if settings.ai_key.is_empty() {
-        return Err("Photo scanning needs an Anthropic API key. Add it in Settings.".into());
+        return Err("Estimates need an Anthropic API key. Add it in Settings.".into());
     }
     let text = json!({ "type": "string" });
     let number = json!({ "type": "number" });
     let fields = json!({
         "food": text, "portion": text, "kcal": number, "kcal_low": number, "kcal_high": number,
-        "protein": number, "carbs": number, "fat": number, "matched": text, "assumptions": text,
+        "protein": number, "carbs": number, "fat": number, "matched": text, "assumptions": text, "meal": text, "eaten_on": text,
         "items": { "type": "array", "items": {
             "type": "object", "properties": { "name": text, "amount": text, "kcal": number },
             "required": ["name", "amount", "kcal"], "additionalProperties": false
@@ -1213,7 +1242,7 @@ mod tests {
         let app = test_app(format!("http://{}", listener.local_addr().unwrap()));
         tokio::spawn(async { axum::serve(listener, Router::new().route("/", post(ai))).await });
         tokio::task::spawn_blocking(move || {
-            let scan = Scan { photo: format!("{JPEG}abcd"), note: "ate half".into() };
+            let scan = Scan { photo: format!("{JPEG}abcd"), note: "ate half".into(), days: String::new() };
             app.db.blocking_lock().execute("INSERT INTO meals VALUES (1, '2026-12-24', 'Lunch', 'My usual laksa', '', 350, 0, 0, 0, '')", []).unwrap();
             let found = ask_ai(&app, &scan).unwrap();
             assert_eq!((found.food.as_str(), found.kcal, found.protein), ("Laksa", 350.0, 10.5), "three quarters of the way up the range");
@@ -1432,7 +1461,7 @@ mod tests {
     #[test]
     fn estimates_lean_unless_the_number_is_known() {
         let at = |percent, low, kcal, high| {
-            let mut found = Estimate { food: "Rice".into(), portion: String::new(), kcal, kcal_low: low, kcal_high: high, protein: 0.0, carbs: 0.0, fat: 0.0, matched: String::new(), assumptions: String::new(), items: vec![] };
+            let mut found = Estimate { food: "Rice".into(), portion: String::new(), kcal, kcal_low: low, kcal_high: high, protein: 0.0, carbs: 0.0, fat: 0.0, matched: String::new(), assumptions: String::new(), meal: String::new(), eaten_on: String::new(), items: vec![] };
             lean(&mut found, percent);
             found.kcal
         };

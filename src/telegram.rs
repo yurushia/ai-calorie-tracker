@@ -1,11 +1,11 @@
-//! Logs meals from photos sent to a Telegram bot. The app asks Telegram for messages, so no port is open to it.
+//! Logs meals from photos and typed messages sent to a Telegram bot. The app asks Telegram for messages, so no port is open to it.
 
 use base64::{Engine, prelude::BASE64_STANDARD};
 
 use super::*;
 
 const HELP: &str = "Send a photo of your meal or its nutrition label (as a photo, not a file). \
-A caption such as \"ate half\" helps the estimate.\n\nUnder each meal, tap Breakdown for the calories of each part, or Edit to correct it.";
+A caption such as \"ate half\" helps the estimate.\n\nNo photo? Type what you had, such as \"2 slices of toast for breakfast\". For another day, say so: \"1 Yakult for yesterday's snack\".\n\nUnder each meal, tap Breakdown for the calories of each part, or Edit to correct it.";
 const EDIT_HELP: &str = "What should I change? Just type it, for example:\n\nI only ate half\nI also had a fried egg\nIt was duck, not chicken\nIt's 650 calories";
 
 pub struct Bot {
@@ -35,6 +35,21 @@ fn link(db: &Connection, key: &str, meal: i64) -> Result<(), String> {
     db.execute("INSERT OR REPLACE INTO telegram (message, meal) VALUES (?, ?)", params![key, meal])
         .map(|_| ())
         .map_err(text_of)
+}
+
+/// Lists the day a message was sent and the week before it, in Singapore time.
+fn recent_days(db: &Connection, sent: &Value) -> Result<String, String> {
+    let day = |ago: i64| {
+        let (date, weekday): (String, u16) = db.query_row(
+            "SELECT date(?1, 'unixepoch', '+8 hours', ?2), CAST(strftime('%w', ?1, 'unixepoch', '+8 hours', ?2) AS INTEGER)",
+            params![sent.as_i64(), format!("-{ago} days")],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let name = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"][usize::from(weekday)];
+        let when = ["today, ", "yesterday, "].get(ago as usize).unwrap_or(&"");
+        Ok(format!("{when}{name} {date}"))
+    };
+    Ok((0..=7).map(day).collect::<rusqlite::Result<Vec<_>>>().map_err(text_of)?.join("; "))
 }
 
 fn summary(db: &Connection, m: &Meal) -> Result<String, String> {
@@ -179,15 +194,21 @@ impl Bot {
             let items = meal.as_ref().map(|m| read_items(&db, m.id)).transpose().map_err(text_of)?.unwrap_or_default();
             (meal, items, linked_meal(&db, &key(message))?.is_some())
         };
-        let (Some(mut meal), Some(words)) = (meal, message["text"].as_str()) else {
+        let Some(words) = message["text"].as_str().filter(|t| !t.starts_with('/')) else {
             return self.say(HELP).map(|_| ());
         };
         if repeated {
             return Ok(()); // Telegram sent it twice; a second egg would be wrong
         }
+        let Some(mut meal) = meal else {
+            if message["reply_to_message"].is_object() {
+                return Err("I can't find the meal you replied to. To log something new, type it without replying.".into());
+            }
+            return self.log_text(message, words);
+        };
         self.typing();
         let Some(new) = ask_ai_to_edit(&self.app, &meal, &items, words)? else {
-            return Err("I didn't find a change to the food, amount or numbers in that, so nothing changed. For the meal type, use the buttons.".into());
+            return Err("I didn't find a change to the food, amount or numbers in that, so nothing changed. For the meal type, use the buttons. For the day, use the web page.".into());
         };
         (meal.food, meal.portion, meal.kcal) = (new.food, new.portion, new.kcal);
         (meal.protein, meal.carbs, meal.fat) = (new.protein, new.carbs, new.fat);
@@ -224,15 +245,32 @@ impl Bot {
             let fits = |p: &&Value| p["width"].as_i64().max(p["height"].as_i64()) <= Some(limit);
             sizes.iter().rfind(fits).or(sizes.first()).unwrap_or(&Value::Null)
         };
-        let scan = Scan { photo: self.download(size(1280))?, note: message["caption"].as_str().unwrap_or_default().into() };
+        let scan = Scan { photo: self.download(size(1280))?, note: message["caption"].as_str().unwrap_or_default().into(), days: self.days(message)? };
         let found = ask_ai(&self.app, &scan)?;
         // The meal is paid for by now, so a failed download falls back to the large photo.
         let small = size(400);
         let photo = self.download(small).or_else(|_| self.download(small)).unwrap_or(scan.photo);
 
+        let once = if album.is_some() { "\n\nAn album counts as one meal, from one photo. Send different meals separately." } else { "" };
+        self.log(message, found, photo, album.as_deref(), once)
+    }
+
+    fn log_text(&self, message: &Value, words: &str) -> Result<(), String> {
+        self.typing();
+        let found = ask_ai(&self.app, &Scan { photo: String::new(), note: words.into(), days: self.days(message)? })?;
+        self.log(message, found, String::new(), None, "")
+    }
+
+    fn days(&self, message: &Value) -> Result<String, String> {
+        recent_days(&self.app.db.blocking_lock(), &message["date"])
+    }
+
+    /// Saves a new meal and shows it.
+    fn log(&self, message: &Value, found: Estimate, photo: String, album: Option<&str>, extra: &str) -> Result<(), String> {
+        let about = format!("\n\nLikely {:.0} to {:.0} kcal. {}{extra}", found.kcal_low, found.kcal_high, found.assumptions);
         let meal = {
             let mut db = self.app.db.blocking_lock();
-            // Singapore time, from when the photo was sent.
+            // Singapore time, from when the message was sent.
             let (day, time): (String, String) = db
                 .query_row(
                     "SELECT date(?1, 'unixepoch', '+8 hours'), strftime('%H:%M', ?1, 'unixepoch', '+8 hours')",
@@ -240,7 +278,15 @@ impl Bot {
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .map_err(text_of)?;
-            let category = meal_at(&meal_times(&db).map_err(text_of)?, &time);
+            // A wrong day would go unnoticed, so an odd one is refused instead of becoming today.
+            let named = found.eaten_on.trim();
+            let past = || db.query_row("SELECT date(?1) IS ?1 AND ?1 <= ?2", [named, &day], |r| r.get::<_, bool>(0)).map_err(text_of);
+            if !named.is_empty() && !past()? {
+                return Err("I couldn't match that to today or an earlier day, so nothing was logged. Send it again with a day such as \"yesterday\" or \"27 December\".".into());
+            }
+            let day = if named.is_empty() { day } else { named.into() };
+            let said = ["Breakfast", "Lunch", "Dinner", "Snack"].into_iter().find(|m| m.eq_ignore_ascii_case(found.meal.trim()));
+            let category = said.unwrap_or(meal_at(&meal_times(&db).map_err(text_of)?, &time));
             let mut meal = Meal {
                 id: 0,
                 day,
@@ -257,14 +303,13 @@ impl Bot {
             let both = db.transaction().map_err(text_of)?;
             meal.id = insert_meal(&both, &meal).map_err(text_of)?;
             link(&both, &key(message), meal.id)?;
-            if let Some(album) = &album {
+            if let Some(album) = album {
                 link(&both, album, meal.id)?;
             }
             both.commit().map_err(text_of)?;
             meal
         };
-        let once = if album.is_some() { "\n\nAn album counts as one meal, from one photo. Send different meals separately." } else { "" };
-        self.show(&meal, &format!("\n\nLikely {:.0} to {:.0} kcal. {}{once}", found.kcal_low, found.kcal_high, found.assumptions))
+        self.show(&meal, &about)
     }
 
     fn show(&self, meal: &Meal, extra: &str) -> Result<(), String> {
@@ -350,6 +395,23 @@ mod tests {
         }
         async fn ai(Json(body): Json<Value>) -> Json<Value> {
             let content = &body["messages"][0]["content"];
+            if let Some(typed) = content.as_str().and_then(|c| c.strip_prefix("The user typed: ")) {
+                assert!(body["system"].as_str().unwrap().contains("There is no photo"));
+                assert!(body["system"].as_str().unwrap().contains("Recent days: today, Wednesday 2026-12-23; yesterday, Tuesday 2026-12-22; Monday 2026-12-21;"));
+                let (food, meal, eaten_on) = match typed {
+                    "2 slices of bread for breakfast" => ("Bread", "Breakfast", ""),
+                    "2 slices of bread" => ("Bread", "", ""),
+                    "1 Yakult for yesterday's snack" => ("Yakult", "Snack", "2026-12-22"),
+                    "lunch on 27 November" => ("Rice", "Lunch", "2026-11-27"),
+                    "dinner tomorrow" => ("Rice", "Dinner", "2026-12-24"),
+                    "30 February" => ("Rice", "Dinner", "2026-02-30"),
+                    "some day" => ("Rice", "Dinner", "someday"),
+                    _ => ("", "", ""),
+                };
+                let found = json!({ "food": food, "portion": "2 slices", "kcal": 160, "kcal_low": 140, "kcal_high": 180, "protein": 5, "carbs": 30, "fat": 2,
+                    "matched": "", "assumptions": "Plain white bread", "meal": meal, "eaten_on": eaten_on, "items": [{ "name": "Bread", "amount": "2 slices", "kcal": 160 }] });
+                return Json(json!({ "content": [{ "type": "text", "text": found.to_string() }] }));
+            }
             if let Some(edit) = content.as_str() {
                 let (saved, words) = edit.split_once("\nThe user says: ").unwrap();
                 let mut meal: Value = serde_json::from_str(saved.trim_start_matches("Saved meal: ")).unwrap();
@@ -459,6 +521,35 @@ mod tests {
             broken["message"]["photo"][0]["file_id"] = "broken".into();
             bot.handle(&broken);
             assert_eq!(meals()[1].photo, format!("{JPEG}{}", BASE64_STANDARD.encode(b"\xff\xd8\xffbig")), "a meal never loses its photo silently");
+
+            app.db.blocking_lock().execute("DELETE FROM meals", []).unwrap();
+            let typed = |id: i64, text: &str| bot.handle(&json!({ "message": { "message_id": id, "date": 1_797_960_600, "from": { "id": 7 }, "chat": { "id": 7 }, "text": text } }));
+            typed(41, "2 slices of bread for breakfast");
+            typed(41, "2 slices of bread for breakfast");
+            assert_eq!(meals().len(), 1, "a repeated message is logged once");
+            let meal = &meals()[0];
+            assert_eq!((meal.day.as_str(), meal.category.as_str(), meal.kcal, meal.photo.as_str()), ("2026-12-23", "Breakfast", 170.0, ""));
+            assert_eq!(last().1["reply_markup"], keyboard("Breakfast", "Breakdown"));
+            typed(42, "2 slices of bread");
+            assert_eq!(meals()[1].category, "Snack", "without a meal, the time decides");
+            typed(43, "hello");
+            assert!(last().1["text"].as_str().unwrap().contains("nothing was logged"));
+            typed(44, "/start");
+            assert_eq!(last().1["text"], HELP);
+            reply(45, "I only ate half");
+            assert!(last().1["text"].as_str().unwrap().contains("can't find the meal you replied to"));
+            assert_eq!(meals().len(), 2);
+            typed(46, "1 Yakult for yesterday's snack");
+            assert_eq!((meals()[2].day.as_str(), meals()[2].category.as_str()), ("2026-12-22", "Snack"));
+            let text = last().1["text"].as_str().unwrap().to_owned();
+            assert!(text.contains("Saved as Snack on 2026-12-22.\nDay total: 170 kcal"), "the total is for that day: {text}");
+            typed(47, "lunch on 27 November");
+            assert_eq!((meals()[3].day.as_str(), meals()[3].category.as_str()), ("2026-11-27", "Lunch"));
+            for (id, bad) in [(48, "dinner tomorrow"), (49, "30 February"), (50, "some day")] {
+                typed(id, bad);
+                assert!(last().1["text"].as_str().unwrap().contains("nothing was logged"), "{bad}");
+            }
+            assert_eq!(meals().len(), 4, "an odd day never becomes today");
         })
         .await
         .unwrap();
